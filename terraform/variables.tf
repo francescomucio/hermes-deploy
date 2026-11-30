@@ -62,9 +62,9 @@ variable "bruno_github_token" {
 }
 
 variable "hermes_image_tag" {
-  description = "Docker image tag for nousresearch/hermes-agent (e.g. v2026.9.14, latest)"
+  description = "Docker image tag for nousresearch/hermes-agent (e.g. v0.23.5, latest)"
   type        = string
-  default     = "v2026.9.14"
+  default     = "v0.23.5"
 }
 
 variable "ollama_model" {

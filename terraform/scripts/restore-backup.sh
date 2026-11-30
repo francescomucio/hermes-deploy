@@ -93,8 +93,11 @@ done
 docker exec hermes sed -i \
   "s|default: anthropic/claude-opus-4.6|default: $OLLAMA_MODEL|; s|base_url: https://openrouter.ai/api/v1|base_url: https://ollama.com/v1|; s|auto_thread: true|auto_thread: false|; s|max_turns: 90|max_turns: 100|" \
   /opt/data/config.yaml
-docker exec hermes grep -q '^- browser$' /opt/data/config.yaml || \
-  docker exec hermes sed -i '/^- hermes-cli$/a\- browser' /opt/data/config.yaml
+# No toolset patch here any more. Since v0.23 the Camofox tools
+# (browser_navigate/browser_click/...) are the `camofox` plugin's toolset, and
+# core's `browser` toolset is browser_exec. Hermes installs the plugin and
+# converts `browser` -> `camofox` on its own, once, because CAMOFOX_URL is set.
+# Re-adding `browser` here would turn browser_exec back on next to Camofox.
 # Fixed Camofox identity so browser_navigate reuses the persisted Reddit
 # login (see reddit-login.py) instead of a fresh random session each task.
 docker exec hermes sed -i "s|user_id: ''|user_id: hermes-reddit|" /opt/data/config.yaml
@@ -271,6 +274,12 @@ for profile, token in tokens.items():
 # same script) — confirmed live twice tonight, the second time by reading
 # container_boot.py directly rather than guessing again from timestamps.
 # The `hermes gateway` CLI is what actually writes `desired_state`.
+#
+# Since v0.22 (multiplex-only), ONE root gateway (gateway-default) serves
+# every profile; the boot hook folds the named slots' intent into it. On a
+# named profile `gateway stop` now PARKS it (writes profiles/<name>/
+# gateway.parked, so the host gateway stops serving it) and `gateway start`
+# unparks it. Same calls, same intent: profiles without a token stay offline.
 docker exec hermes /opt/hermes/.venv/bin/hermes gateway start 2>/dev/null || true
 echo "$PROFILE_DISCORD_TOKENS" | python3 -c "
 import sys, json, os, subprocess
