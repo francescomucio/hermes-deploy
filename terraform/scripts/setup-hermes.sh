@@ -74,6 +74,34 @@ fi
 echo "Pulling Hermes image: nousresearch/hermes-agent:$HERMES_IMAGE_TAG"
 docker pull "nousresearch/hermes-agent:$HERMES_IMAGE_TAG"
 
+# Local image = upstream + what Discord voice channels need. The upstream
+# image has discord.py[voice]/PyNaCl/davey but no libopus ("Opus codec not
+# found — voice channel playback disabled"), and neither local STT
+# (faster-whisper) nor Edge TTS. Hermes would lazy-install the Python parts
+# into the image's own venv, which is lost on every image upgrade, so they
+# are baked in here instead, from upstream's own uv.lock (extras
+# stt-whisper + edge-tts; --inexact keeps everything already installed).
+# The Dockerfile lives inline so editing it changes this script's hash and
+# re-triggers the Terraform resource.
+HERMES_LOCAL_IMAGE="hermes-agent-local:$HERMES_IMAGE_TAG"
+echo "Building $HERMES_LOCAL_IMAGE (voice: libopus + faster-whisper + edge-tts)"
+BUILD_DIR=$(mktemp -d)
+cat > "$BUILD_DIR/Dockerfile" <<'DOCKEREOF'
+ARG HERMES_IMAGE_TAG
+FROM nousresearch/hermes-agent:${HERMES_IMAGE_TAG}
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libopus0 \
+ && rm -rf /var/lib/apt/lists/*
+RUN cd /opt/hermes \
+ && UV=$(ls /opt/hermes/tools/uv-*/uv | head -1) \
+ && UV_PYTHON_DOWNLOADS=never "$UV" sync --frozen --inexact --no-install-project \
+      --extra stt-whisper --extra edge-tts \
+ && /opt/hermes/.venv/bin/python -c "import ctypes.util, faster_whisper, edge_tts; assert ctypes.util.find_library('opus'), 'libopus not found'"
+DOCKEREOF
+docker build -q --build-arg "HERMES_IMAGE_TAG=$HERMES_IMAGE_TAG" -t "$HERMES_LOCAL_IMAGE" "$BUILD_DIR"
+rm -rf "$BUILD_DIR"
+
 # Set up deploy key (stored with \n escapes in env file)
 mkdir -p /root/.ssh
 printf '%b' "$DEPLOY_KEY" > /root/.ssh/hermes_deploy_key
@@ -142,8 +170,8 @@ WEB_PROXY_URL=$WEB_PROXY_URL
 WEB_NO_PROXY=$WEB_NO_PROXY
 EOF
 
-# Write docker-compose.override.yml (uses pre-built image, no build needed)
-HERMES_IMAGE="nousresearch/hermes-agent:$HERMES_IMAGE_TAG"
+# Write docker-compose.override.yml (local voice-enabled image, built above)
+HERMES_IMAGE="$HERMES_LOCAL_IMAGE"
 cat > /opt/hermes/docker-compose.override.yml <<'COMPEOF'
 services:
   gateway:

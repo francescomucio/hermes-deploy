@@ -70,6 +70,20 @@ EOF
     rclone copy r2:hermes-backups/latest/ /root/.hermes/ \
       --transfers 4
 
+    # SQLite databases are backed up as gzipped snapshots in latest-db/
+    # (<relpath>.db.gz, see hermes-backup), not in latest/. Older backups
+    # kept raw .db files in latest/ and have no latest-db/: nothing to do.
+    DB_RESTORE=$(mktemp -d)
+    rclone copy r2:hermes-backups/latest-db/ "$DB_RESTORE" --transfers 4 2>/dev/null || true
+    (cd "$DB_RESTORE" && find . -name "*.db.gz" -type f) | while IFS= read -r gz; do
+      rel=${gz#./}; target="/root/.hermes/${rel%.gz}"
+      mkdir -p "$(dirname "$target")"
+      rm -f "$target-wal" "$target-shm"
+      gunzip -c "$DB_RESTORE/$rel" > "$target.part" && mv "$target.part" "$target"
+      echo "  Restored database: ${rel%.gz}"
+    done
+    rm -rf "$DB_RESTORE"
+
     # Fix ownership
     chown -R 10000:10000 /root/.hermes/
 

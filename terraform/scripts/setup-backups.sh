@@ -49,14 +49,8 @@ if ! flock -n 200; then
   exit 0
 fi
 
-# Checkpoint SQLite WAL files so all data is in the main .db before sync
-find "$BACKUP_DIR" -name "*.db" -type f 2>/dev/null | while read -r db; do
-  sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-done
-
-# Sync data to R2 (excludes caches, temp files, and reproducible artifacts —
-# venvs/node_modules/build caches don't need backing up, they blow up the
-# file count and slow every sync down; ~178K files/4.5GB before this).
+# What stays off R2. One list (rclone --filter rules) used both to pick the
+# SQLite databases to snapshot and for the main sync, so they never diverge.
 #
 # NOTE on `**/.local/share/uv/**`-style patterns: confirmed live that
 # rclone's `**/` prefix doesn't reliably match a multi-segment literal
@@ -67,31 +61,94 @@ done
 # manually. Fixed by dropping the `**/` prefix for paths known to always
 # sit at the backup root (`.local/share/uv/**`, not `**/.local/...`) —
 # confirmed empirically to actually match, unlike the broken version.
+# (Caches, temp files and reproducible artifacts — venvs/node_modules/build
+# caches blow up the file count; ~178K files/4.5GB before these.)
+FILTERS=(
+  --filter "- cache/**"
+  --filter "- .cache/**"
+  --filter "- image_cache/**"
+  --filter "- audio_cache/**"
+  --filter "- logs/**"
+  --filter "- *.db-shm"
+  --filter "- *.db-wal"
+  --filter "- lost+found/**"
+  --filter "- **/.venv/**"
+  --filter "- **/venv/**"
+  --filter "- **/__pycache__/**"
+  --filter "- **/.ruff_cache/**"
+  --filter "- **/.pytest_cache/**"
+  --filter "- **/.mypy_cache/**"
+  --filter "- **/node_modules/**"
+  --filter "- **/.cache/**"
+  --filter "- .local/share/uv/**"
+  --filter "- .venv*/**"
+  --filter "- lsp/**"
+  --filter "- cron/ticker_*"
+  --filter "- google-venv/**"
+  --filter "- data-berlin-jobs/**"
+  --filter "- tee-for-transform/**"
+  --filter "- t4t-review/**"
+)
+
+# SQLite databases go up as compressed, consistent snapshots in latest-db/
+# (<relpath>.db.gz), never as live files. The session DBs (state.db: 1.6GB
+# for Claudiano alone, ~2.2GB in total) change on every message, and R2
+# can't patch an object, so syncing them raw re-uploaded all of it on every
+# run. Worse, a bot writing mid-upload made rclone flag "source changed"
+# and retry the WHOLE sync: ~6GB read and ~1h per backup (2026-11-30).
+# `.backup` is SQLite's online backup API — a consistent copy, WAL included,
+# while the gateway keeps writing. A DB is re-snapshotted only when it (or
+# its WAL) changed since its last snapshot.
+DB_STAGE=/var/backups/hermes-db
+install -d -m 700 "$DB_STAGE"
+db_total=0; db_fresh=0; db_failed=0
+while IFS= read -r rel; do
+  db="$BACKUP_DIR/$rel"; out="$DB_STAGE/$rel.gz"
+  db_total=$((db_total + 1))
+  changed=$(stat -c %Y "$db" 2>/dev/null || echo 0)
+  wal=$(stat -c %Y "$db-wal" 2>/dev/null || echo 0)
+  [ "$wal" -gt "$changed" ] && changed=$wal
+  if [ -f "$out" ] && [ "$(stat -c %Y "$out")" -gt "$changed" ]; then
+    continue
+  fi
+  mkdir -p "$(dirname "$out")"
+  tmp="$DB_STAGE/.snapshot.tmp"
+  rm -f "$tmp"
+  if sqlite3 -cmd ".timeout 30000" "$db" ".backup '$tmp'" \
+     && gzip -n -6 -c "$tmp" > "$out.part" && mv "$out.part" "$out"; then
+    db_fresh=$((db_fresh + 1))
+  elif gzip -n -6 -c "$db" > "$out.part" && mv "$out.part" "$out"; then
+    # Not SQLite (or locked past the timeout): a raw copy beats dropping it,
+    # since *.db is excluded from the main sync.
+    db_failed=$((db_failed + 1))
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) WARNING: sqlite .backup failed for $rel, stored a raw copy" >> /var/log/hermes-backup.log
+  else
+    db_failed=$((db_failed + 1))
+    rm -f "$out.part"
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) WARNING: no snapshot for $rel" >> /var/log/hermes-backup.log
+  fi
+  rm -f "$tmp"
+done < <(rclone lsf -R --files-only "${FILTERS[@]}" --filter "+ *.db" --filter "- *" "$BACKUP_DIR")
+# Drop snapshots of databases that no longer exist.
+find "$DB_STAGE" -name "*.db.gz" -type f | while IFS= read -r gz; do
+  rel=${gz#"$DB_STAGE"/}
+  [ -f "$BACKUP_DIR/${rel%.gz}" ] || rm -f "$gz"
+done
+
+# Snapshots first: the main sync below excludes *.db with --delete-excluded,
+# which removes the raw .db copies from latest/ — that must only happen once
+# their snapshots are safely in latest-db/ (set -e stops here otherwise).
+rclone sync "$DB_STAGE" "$BUCKET/latest-db/" --filter "+ *.db.gz" --filter "- *" \
+  --transfers 4 --fast-list --quiet
+
+# --update --use-server-modtime: compare against the upload time R2 returns
+# in the listing instead of the mtime rclone stores as object metadata,
+# which costs one HEAD request per object. With ~133K files that walk alone
+# took 20+ min; this way a full comparison is ~50s (measured 2026-11-30).
 rclone sync "$BACKUP_DIR" "$BUCKET/latest/" \
-  --exclude "cache/**" \
-  --exclude ".cache/**" \
-  --exclude "image_cache/**" \
-  --exclude "audio_cache/**" \
-  --exclude "logs/**" \
-  --exclude "*.db-shm" \
-  --exclude "*.db-wal" \
-  --exclude "lost+found/**" \
-  --exclude "**/.venv/**" \
-  --exclude "**/venv/**" \
-  --exclude "**/__pycache__/**" \
-  --exclude "**/.ruff_cache/**" \
-  --exclude "**/.pytest_cache/**" \
-  --exclude "**/.mypy_cache/**" \
-  --exclude "**/node_modules/**" \
-  --exclude "**/.cache/**" \
-  --exclude ".local/share/uv/**" \
-  --exclude ".venv*/**" \
-  --exclude "lsp/**" \
-  --exclude "cron/ticker_*" \
-  --exclude "google-venv/**" \
-  --exclude "data-berlin-jobs/**" \
-  --exclude "tee-for-transform/**" \
-  --exclude "t4t-review/**" \
+  "${FILTERS[@]}" \
+  --filter "- *.db" \
+  --update --use-server-modtime \
   --delete-excluded \
   --transfers 4 \
   --fast-list \
@@ -115,6 +172,7 @@ HOUR=$(date -u +%H)
 if [ "$DOW" = "7" ] && [ "$HOUR" = "03" ]; then
   WEEK=$(date -u +%Y-W%V)
   rclone copy "$BUCKET/latest/" "$BUCKET/weekly/$WEEK/" --transfers 4 --fast-list --quiet
+  rclone copy "$BUCKET/latest-db/" "$BUCKET/weekly/$WEEK/.db-snapshots/" --transfers 4 --fast-list --quiet
 
   # Prune snapshots older than 4 weeks
   rclone lsd "$BUCKET/weekly/" 2>/dev/null | awk '{print $NF}' | sort | head -n -4 | while read -r old; do
@@ -122,7 +180,7 @@ if [ "$DOW" = "7" ] && [ "$HOUR" = "03" ]; then
   done
 fi
 
-echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup complete" >> /var/log/hermes-backup.log
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) backup complete (db snapshots: $db_fresh new of $db_total, $db_failed failed)" >> /var/log/hermes-backup.log
 
 # Status file visible to Hermes profiles (BACKUP_DIR is bind-mounted into
 # containers at /opt/data) — lets Claudiano/etc check backup health without
