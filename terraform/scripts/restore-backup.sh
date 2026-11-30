@@ -281,6 +281,13 @@ for profile, token in tokens.items():
 # gateway.parked, so the host gateway stops serving it) and `gateway start`
 # unparks it. Same calls, same intent: profiles without a token stay offline.
 docker exec hermes /opt/hermes/.venv/bin/hermes gateway start 2>/dev/null || true
+# Park/unpark only once the host gateway is up. Found live on the v0.23.5
+# upgrade: `gateway stop` sent ~30s into the gateway's boot printed nothing,
+# wrote no gateway.parked, and the token-less profiles stayed served.
+for _ in $(seq 1 40); do
+  docker exec hermes /opt/hermes/.venv/bin/hermes gateway list 2>/dev/null | grep -q '✓ default' && break
+  sleep 3
+done
 echo "$PROFILE_DISCORD_TOKENS" | python3 -c "
 import sys, json, os, subprocess
 
@@ -298,14 +305,26 @@ result = subprocess.run(['docker', 'exec', 'hermes', 'ls', '/opt/data/profiles/'
 # PROFILE_DISCORD_TOKENS to begin with.
 all_profiles = [p for p in result.stdout.split() if p and p != 'default']
 
+import time
 for profile in all_profiles:
     home = f'/opt/data/profiles/{profile}'
+    marker = f'/root/.hermes/profiles/{profile}/gateway.parked'
     if profile in profiles_with_tokens:
-        os.system(f'docker exec -e HERMES_HOME={home} hermes /opt/hermes/.venv/bin/hermes gateway start 2>/dev/null || true')
-        print(f'  Started gateway: {profile}')
+        # Served by the host gateway unless parked; `gateway start` on a
+        # served profile only prints a refusal, so unpark only when needed.
+        if os.path.exists(marker):
+            os.system(f'docker exec -e HERMES_HOME={home} hermes /opt/hermes/.venv/bin/hermes gateway start >/dev/null 2>&1 || true')
+        print(f'  Serving gateway: {profile}' + (' (STILL PARKED)' if os.path.exists(marker) else ''))
     else:
-        os.system(f'docker exec -e HERMES_HOME={home} hermes /opt/hermes/.venv/bin/hermes gateway stop 2>/dev/null || true')
-        print(f'  Stopped gateway (no token): {profile}')
+        # Verify the park actually landed (marker on disk); retry while the
+        # host gateway finishes settling.
+        for attempt in range(5):
+            os.system(f'docker exec -e HERMES_HOME={home} hermes /opt/hermes/.venv/bin/hermes gateway stop >/dev/null 2>&1 || true')
+            if os.path.exists(marker):
+                break
+            time.sleep(5)
+        print(f'  Parked gateway (no token): {profile}' if os.path.exists(marker)
+              else f'  WARNING: could not park {profile}')
 "
 
 echo "=== Restore complete ==="
