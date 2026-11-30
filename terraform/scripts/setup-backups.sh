@@ -88,6 +88,15 @@ FILTERS=(
   --filter "- data-berlin-jobs/**"
   --filter "- tee-for-transform/**"
   --filter "- t4t-review/**"
+  # Coder (Kitt) scratch, confirmed disposable by the user 2026-11-30: a uv
+  # cache, PR/branch worktrees and tmp checkouts — ~108K of the 133K files
+  # the sync had to walk. Anchored to the backup root (leading /).
+  --filter "- /scripts/uvcache-*/**"
+  --filter "- /scripts/pr[0-9]*/**"
+  --filter "- /scripts/wt-*/**"
+  --filter "- /scripts/dbj_head/**"
+  --filter "- /wt/**"
+  --filter "- /tmp_*/**"
 )
 
 # SQLite databases go up as compressed, consistent snapshots in latest-db/
