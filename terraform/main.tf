@@ -391,6 +391,7 @@ resource "null_resource" "hermes_profiles" {
       file("${path.module}/../profiles/coder/SOUL.md"),
       file("${path.module}/../profiles/researcher/SOUL.md"),
       file("${path.module}/scripts/deploy-profiles.sh"),
+      join("", [for f in sort(fileset("${path.module}/../plugins", "**")) : filesha256("${path.module}/../plugins/${f}")]),
       local_file.himalaya_config.content_sha256,
     ]))
   }

@@ -36,6 +36,19 @@ for profile in /opt/hermes-deploy/profiles/*/; do
   done
 done
 
+# Our own Hermes plugins (plugins/<name>/ in this repo), copied over and
+# enabled. Plugins are opt-in: `hermes plugins enable` adds them to the root
+# config's plugins.enabled, which the single multiplexed gateway reads.
+for plugin in /opt/hermes-deploy/plugins/*/; do
+  [ -d "$plugin" ] || continue
+  name=$(basename "$plugin")
+  echo "Deploying plugin: $name"
+  rm -rf "/root/.hermes/plugins/$name"
+  cp -r "$plugin" "/root/.hermes/plugins/$name"
+  chown -R 10000:10000 "/root/.hermes/plugins/$name"
+  docker exec hermes hermes plugins enable "$name" >/dev/null 2>&1 || echo "WARNING: could not enable plugin $name"
+done
+
 # Write himalaya config
 mkdir -p /root/.hermes/.config/himalaya
 cp /root/.deploy-staging/himalaya-config.toml /root/.hermes/.config/himalaya/config.toml

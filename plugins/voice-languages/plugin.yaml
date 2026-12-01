@@ -1,0 +1,11 @@
+name: voice-languages
+label: Voice languages
+kind: standalone
+version: 1.0.0
+description: >
+  Limits local Whisper language detection to the languages the user speaks
+  (STT_LANGUAGES, default "it,en"), so short Italian clips are no longer
+  transcribed as French.
+author: Mucio
+provides_hooks:
+  - pre_transcription
