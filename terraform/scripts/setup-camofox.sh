@@ -26,14 +26,19 @@ fi
 # Pinned to an upstream release tag. To upgrade, bump CAMOFOX_REF and
 # CAMOUFOX_VERSION/CAMOUFOX_RELEASE together (the latter from the Dockerfile's
 # ARG defaults at that tag) — see README "Camofox Browser Automation".
-CAMOFOX_REF="v1.17.0"
+CAMOFOX_REF="v1.19.0"
 CAMOUFOX_VERSION="152.0.4"
-CAMOUFOX_RELEASE="beta.28"
-CAMOFOX_IMAGE="camofox-browser:${CAMOFOX_REF}-${CAMOUFOX_VERSION}-x86_64"
+CAMOUFOX_RELEASE="beta.30"
+# -p1: our local patch below (bump when it changes, to force a rebuild).
+CAMOFOX_IMAGE="camofox-browser:${CAMOFOX_REF}-${CAMOUFOX_VERSION}-p1-x86_64"
 # Bump when the `docker run` flags/env below change, so existing containers
 # get recreated to pick them up (flags only take effect at creation).
-CAMOFOX_RUN_REV="2"
+CAMOFOX_RUN_REV="5"
 mkdir -p /opt/camofox-data
+# Since v1.19.0 the image runs as uid 1000 (primary group 0) and keeps its
+# data in /home/camofox/.camofox; the bind-mounted dir must be writable by it.
+chown -R 1000:0 /opt/camofox-data
+chmod -R u+rwX,g+rwX /opt/camofox-data
 CAMOFOX_FRESH_INSTALL=false
 
 # Build first, so an outdated container keeps serving until its
@@ -50,13 +55,13 @@ if ! docker image inspect "$CAMOFOX_IMAGE" >/dev/null 2>&1; then
   # or made configurable upstream by v1.17.0, see README).
   git -C /opt/camofox-browser fetch -q --tags origin
   git -C /opt/camofox-browser checkout -q -f "$CAMOFOX_REF"
-  # Upstream bug (jo-inc/camofox-browser#11025, v1.17.0): the Dockerfile runs
-  # `npm ci` before copying postinstall.js, which package.json's postinstall
-  # hook needs — the build fails with "Cannot find module /app/postinstall.js".
-  # Copy it (and the one lib file it imports) in first; it then finds the
-  # pre-baked Camoufox and skips its download. Drop once #11025 is fixed.
-  grep -q '^COPY postinstall.js' /opt/camofox-browser/Dockerfile || \
-    sed -i '0,/^COPY scripts\/ \.\/scripts\/$/s//COPY scripts\/ .\/scripts\/\nCOPY postinstall.js .\/\nCOPY lib\/camoufox-download.js .\/lib\//' /opt/camofox-browser/Dockerfile
+  # Upstream bug (v1.19.0): the image runs as uid 1000 (group 0) but leaves
+  # /opt/camoufox-cache read-only (a+rX), and at startup Camoufox writes the
+  # GeoIP database and the uBlock addon there — EACCES, crash loop. Make it
+  # group-writable. Running as root instead doesn't work: Firefox refuses to
+  # start when $HOME (/home/camofox) isn't owned by the current user.
+  sed -i 's|chmod -R a+rX \${XDG_CACHE_HOME}|chmod -R a+rX,g+w ${XDG_CACHE_HOME}|' /opt/camofox-browser/Dockerfile
+  grep -q 'a+rX,g+w' /opt/camofox-browser/Dockerfile || { echo "Camofox Dockerfile patch no longer applies"; exit 1; }
   # VERSION/RELEASE must be passed explicitly: the Makefile's own defaults
   # (135.0.1-beta.24) are stale and, passed as --build-arg, override the
   # Dockerfile's pinned Camoufox — silently pairing new server code with an
@@ -72,7 +77,7 @@ fi
 # logins) survives the recreate.
 if docker ps -a --format '{{.Names}}' | grep -qx camofox-browser; then
   NEEDS_RECREATE=false
-  docker inspect camofox-browser --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' | grep -qx /opt/camofox-data || NEEDS_RECREATE=true
+  docker inspect camofox-browser --format '{{range .Mounts}}{{.Source}}:{{.Destination}}{{"\n"}}{{end}}' | grep -qx /opt/camofox-data:/home/camofox/.camofox || NEEDS_RECREATE=true
   [ "$(docker inspect camofox-browser --format '{{.HostConfig.NetworkMode}}')" = "host" ] || NEEDS_RECREATE=true
   [ "$(docker inspect camofox-browser --format '{{.Config.Image}}')" = "$CAMOFOX_IMAGE" ] || NEEDS_RECREATE=true
   [ "$(docker inspect camofox-browser --format '{{index .Config.Labels "hermes.camofox.run-rev"}}')" = "$CAMOFOX_RUN_REV" ] || NEEDS_RECREATE=true
@@ -119,7 +124,7 @@ else
     --memory=1536m --memory-swap=2048m \
     --shm-size=1g \
     --label hermes.camofox.run-rev="$CAMOFOX_RUN_REV" \
-    -v /opt/camofox-data:/root/.camofox \
+    -v /opt/camofox-data:/home/camofox/.camofox \
     -e CAMOFOX_BIND_HOST=127.0.0.1 \
     -e MAX_OLD_SPACE_SIZE=512 \
     -e BROWSER_RSS_RESTART_THRESHOLD_MB=1000 \

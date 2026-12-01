@@ -353,13 +353,20 @@ Left unset by default; everything else (navigation, persisted Reddit login, etc.
 
 ### Version pinning and upgrades
 
-Pinned in `setup-camofox.sh` to a release tag (`CAMOFOX_REF`, currently `v1.17.0`) plus the
+Pinned in `setup-camofox.sh` to a release tag (`CAMOFOX_REF`, currently `v1.19.0`) plus the
 Camoufox browser build it expects (`CAMOUFOX_VERSION`/`CAMOUFOX_RELEASE`, currently
-`152.0.4`/`beta.28`). To upgrade, bump all three together, taking the Camoufox pair from the
+`152.0.4`/`beta.30`). To upgrade, bump all three together, taking the Camoufox pair from the
 `ARG` defaults in the upstream `Dockerfile` at that tag. The image is tagged with both, so the
 next run of the script builds it, recreates the container (the `/opt/camofox-data` volume and its
 logins survive) and removes the old image. Changing the `docker run` flags needs a
 `CAMOFOX_RUN_REV` bump to trigger a recreate.
+
+Since `v1.19.0` the image runs as uid 1000 (primary group 0) with its data in
+`/home/camofox/.camofox`, so `/opt/camofox-data` is bind-mounted there and chowned `1000:0`. One
+local patch remains (the image tag carries `-p1`): upstream leaves `/opt/camoufox-cache` read-only
+for that user, but Camoufox writes the GeoIP database and the uBlock addon there at startup
+(EACCES, crash loop), so the script makes it group-writable before building. Running the container
+as root is no workaround: Firefox refuses to start when `$HOME` isn't owned by the current user.
 
 Trap: the upstream `Makefile` still defaults to Camoufox `135.0.1-beta.24` and passes it as a
 `--build-arg`, overriding the `Dockerfile`'s pin. A plain `make build` pairs new server code with
