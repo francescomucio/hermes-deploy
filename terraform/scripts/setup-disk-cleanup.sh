@@ -39,6 +39,10 @@ rm -rf /root/.hermes/home/.duckdb/extensions
 journalctl --vacuum-time=7d
 apt-get clean
 docker builder prune -f >/dev/null
+# Untagged images: the runner re-pulls actions-runner:latest and every
+# Hermes upgrade rebuilds the local image, each leaving the old one behind
+# as <none> (2 x 2.2GB found 2026-12-01). Dangling only, never a tagged image.
+docker image prune -f >/dev/null
 
 # Finished/abandoned kanban task workspaces: if no file in the workspace
 # has been touched in $STALE_DAYS days, the task is done or dead — remove
