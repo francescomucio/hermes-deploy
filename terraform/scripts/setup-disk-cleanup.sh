@@ -38,7 +38,9 @@ rm -rf /root/.hermes/home/.duckdb/extensions
 # System logs & package manager cache
 journalctl --vacuum-time=7d
 apt-get clean
-docker builder prune -f >/dev/null
+# -a: all build cache, not just dangling. Only the Camofox and local Hermes
+# image builds use it, once per upgrade; it had grown to 9GB (2026-12-01).
+docker builder prune -af >/dev/null
 # Untagged images: the runner re-pulls actions-runner:latest and every
 # Hermes upgrade rebuilds the local image, each leaving the old one behind
 # as <none> (2 x 2.2GB found 2026-12-01). Dangling only, never a tagged image.
@@ -72,6 +74,24 @@ for e in /root/.hermes/tmp/*; do
     rm -rf "$e"
   fi
 done
+
+# Coder (Kitt) scratch at fixed spots: PR/branch worktrees, their uv caches
+# and tmp checkouts (the same set hermes-backup excludes). Confirmed
+# disposable by the user 2026-11-30; 13.6GB of them, most orphaned from
+# their repo, had piled up by 2026-12-01. 14 days untouched = abandoned.
+SCRATCH_CUTOFF=$(( $(date +%s) - 14*86400 ))
+for d in /root/.hermes/scripts/uvcache-*/ /root/.hermes/scripts/pr[0-9]*/ \
+         /root/.hermes/scripts/wt-*/ /root/.hermes/scripts/dbj_head/ \
+         /root/.hermes/wt/*/ /root/.hermes/tmp_*/; do
+  [ -d "$d" ] || continue
+  last=$(find "$d" -type f -printf '%T@\n' 2>/dev/null | sort -rn | head -1)
+  last=${last%%.*}
+  if [ -z "$last" ] || [ "$last" -lt "$SCRATCH_CUTOFF" ]; then
+    echo "removing stale coder scratch: $d"
+    rm -rf "$d"
+  fi
+done
+git -c safe.directory='*' -C /root/.hermes/data-berlin-jobs worktree prune 2>/dev/null || true
 
 # The hermes container's own /tmp (its writable layer, not a bind mount —
 # invisible from /root/.hermes). Bots use it as a scratchpad: scraped pages,
