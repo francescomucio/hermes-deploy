@@ -45,8 +45,20 @@ for plugin in /opt/hermes-deploy/plugins/*/; do
   echo "Deploying plugin: $name"
   rm -rf "/root/.hermes/plugins/$name"
   cp -r "$plugin" "/root/.hermes/plugins/$name"
+  touch "/root/.hermes/plugins/$name/.from-deploy-repo"   # marks it as ours, see below
   chown -R 10000:10000 "/root/.hermes/plugins/$name"
   docker exec hermes hermes plugins enable "$name" >/dev/null 2>&1 || echo "WARNING: could not enable plugin $name"
+done
+# A plugin we deployed earlier but since removed/renamed in the repo: disable
+# and delete it, so it can't keep running next to its replacement. Plugins
+# installed any other way (catalog, by hand) have no marker and are left alone.
+for marker in /root/.hermes/plugins/*/.from-deploy-repo /root/.hermes/plugins/voice-languages/plugin.yaml; do
+  [ -e "$marker" ] || continue
+  name=$(basename "$(dirname "$marker")")
+  [ -d "/opt/hermes-deploy/plugins/$name" ] && continue
+  echo "Removing plugin no longer in the repo: $name"
+  docker exec hermes hermes plugins disable "$name" >/dev/null 2>&1 || true
+  rm -rf "/root/.hermes/plugins/$name"
 done
 
 # Write himalaya config

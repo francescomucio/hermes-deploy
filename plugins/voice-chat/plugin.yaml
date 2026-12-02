@@ -1,0 +1,12 @@
+name: voice-chat
+label: Voice chat
+kind: standalone
+version: 1.0.0
+description: >
+  Discord voice-chat tweaks: Whisper language detection limited to Italian and
+  English, approval requests spoken in the voice channel and answerable by
+  voice (owner only), and short spoken-style replies to voice turns.
+author: Mucio
+provides_hooks:
+  - pre_transcription
+  - pre_gateway_dispatch
