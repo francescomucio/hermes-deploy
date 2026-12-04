@@ -621,3 +621,42 @@ session_reset:
   at_hour: 4
   idle_minutes: 1440
   mode: both
+mcp_servers:
+  luma:
+    url: https://mcp.luma.com
+    auth: oauth
+    enabled: true
+    tools:
+      include:
+        - get_self
+        - lookup_entity
+        - list_calendars
+        - get_calendar
+        - list_calendar_events
+        - list_pending_calendar_events
+        - list_events
+        - get_event
+        - list_guests
+        - get_guest
+        - get_event_feedback_summary
+        - list_event_feedback
+        - list_calendar_contacts
+        - list_calendar_contact_tags
+        - list_calendar_event_tags
+        - list_calendar_admins
+        - list_membership_tiers
+        - list_organizations
+        - list_organization_admins
+        - list_organization_calendars
+        - list_coupons
+        - list_blasts
+        - search_events
+  idealo:
+    url: https://mcp.idealo.com/mcp
+    auth: oauth
+    enabled: true
+  kleinanzeigen:
+    command: /opt/data/mcp/kleinanzeigen-mcp/.venv/bin/python
+    args:
+      - /opt/data/mcp/kleinanzeigen-mcp/server.py
+    enabled: true
