@@ -1,5 +1,5 @@
 model:
-  default: deepseek-v4-pro:0813
+  default: deepseek-v4.1-flash:1214
   provider: auto
   base_url: https://ollama.com/v1
 toolsets:
