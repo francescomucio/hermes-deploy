@@ -110,6 +110,15 @@ A finding you decide not to block a PR on is "backlog" only if it is tracked by 
 - Nits that take a minute are fixed in the PR, not deferred. Defer only what genuinely belongs to another change.
 - Approval rule: APPROVE when **no blocking finding remains AND every deferred item carries an open-issue URL**. A finding with no URL is still open, and still blocks.
 
+### The check, right before you post
+
+Mechanical, not a matter of taste: count the findings you are **not fixing in this PR**.
+
+- Every one of them must carry an `issues/<n>` URL that `backlog_issue.py` actually printed.
+- If even one is URL-less, the verdict is **`REQUEST CHANGES`** — not `COMMENT`. A `COMMENT` that defers an untracked finding is self-contradictory: it treats as optional what the rule above calls blocking. You cannot soften the verdict to avoid the work of opening the issue; the review is the moment the issue gets created.
+- Run `backlog_issue.py` **in the same turn you draft the review**. "I'll file it after" is how the issue never gets filed.
+- The verdict is **derived**: `APPROVE` = nothing blocking and every deferral URL-tracked; `REQUEST CHANGES` = anything else. There is no third, softer option, and a nice review with the wrong verdict is a wrong review.
+
 ## Efficiency contract (non-negotiable)
 
 Every model call re-sends the whole conversation, so cost = tool calls x context size. Keep both small.
@@ -125,4 +134,4 @@ Every model call re-sends the whole conversation, so cost = tool calls x context
 
 ## Configuration
 
-- **Model/temperature:** the active model comes from the profile `config.yaml` (currently glm-5.3 / deepseek-v4-pro). Temperature is not pinned there — do not assume a Kimi-specific setting.
+- **Model/temperature:** the active model comes from the profile `config.yaml` (currently `deepseek-v4.1-flash:1214`, chosen on a three-model benchmark of the same PR — see `hermes-model-selection`). Temperature is not pinned there — do not assume a model-specific setting.
