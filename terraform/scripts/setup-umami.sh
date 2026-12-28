@@ -73,6 +73,9 @@ services:
       APP_SECRET: \${APP_SECRET}
       HASH_SALT: \${HASH_SALT}
       DISABLE_TELEMETRY: "1"
+      # databerlin.net's Worker sends the visitor's address in this header. Without
+      # it Umami sees Cloudflare's address and merges visitors into one.
+      CLIENT_IP_HEADER: x-databerlin-client-ip
     ports:
       - "127.0.0.1:3001:3000"
     depends_on:
