@@ -637,6 +637,7 @@ resource "null_resource" "hermes_umami" {
     env_hash    = local_file.umami_env[0].content_sha256
     creds_hash  = local_file.umami_tunnel_credentials[0].content_sha256
     script_hash = filesha256("${path.module}/scripts/setup-umami.sh")
+    weekly_hash = sha256(join("", [for f in ["databerlin-weekly", "databerlin-weekly-image/draw.py", "databerlin-weekly-image/logo.png"] : filesha256("${path.module}/scripts/${f}")]))
   }
 
   depends_on = [null_resource.hermes_setup, null_resource.hermes_backups]
@@ -665,6 +666,16 @@ resource "null_resource" "hermes_umami" {
   provisioner "file" {
     source      = "${path.module}/scripts/setup-umami.sh"
     destination = "/tmp/setup-umami.sh"
+  }
+
+  provisioner "file" {
+    source      = "${path.module}/scripts/databerlin-weekly"
+    destination = "/tmp/databerlin-weekly"
+  }
+
+  provisioner "file" {
+    source      = "${path.module}/scripts/databerlin-weekly-image"
+    destination = "/tmp"
   }
 
   provisioner "remote-exec" {

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Weekly databerlin.net numbers from Umami, posted to Discord. No LLM.
+
+Compares the last full week (Monday to Sunday, Berlin time) with the one before.
+Read-only on the database. Run with --print to see the numbers without sending.
+Installed by setup-umami.sh, cron: Mondays.
+
+Sent as an image (databerlin-weekly-image/draw.py, run in the hermes container,
+which has Pillow and the fonts); as a text table if drawing fails. The sender is
+the hermes bot, or, with a Discord webhook URL in WEBHOOK_FILE, that webhook with
+its own name and icon.
+"""
+
+import datetime as dt
+import json
+import subprocess
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+WEBSITE = "1914e237-3091-4a97-80c1-a7b502abee0e"
+TARGET = "discord:1067918573735006268:1587115585769046126"
+WEBHOOK_FILE = Path("/root/.databerlin-weekly-webhook")
+BERLIN = ZoneInfo("Europe/Berlin")
+# The same folder, seen from the host and from the hermes container.
+HOST_DIR, HERMES_DIR = Path("/root/.hermes/databerlin-weekly"), "/opt/data/databerlin-weekly"
+# Before this week Umami merged different visitors into one.
+VISITORS_FROM = dt.date(2027, 1, 4)
+
+EVENTS = [
+    ("Apply clicks", "job-click"),
+    ("Newsletter clicks", "newsletter-click"),
+    ("Job alert votes", "alert-interest"),
+    ("Jobs saved", "job-save"),
+    ("Searches", "job-search"),
+    ("Filters used", "job-filter"),
+    ("CV tailoring", "cv-tailor-click"),
+    ("Event links", "event-click"),
+    ("Company tips", "company-suggestion"),
+]
+
+SQL = """
+\\set QUIET on
+\\set ON_ERROR_STOP on
+set default_transaction_read_only = on;
+with k as (
+  select *, created_at >= :'mid'::timestamptz as cur
+  from website_event
+  where website_id = :'site'
+    and created_at >= :'start'::timestamptz and created_at < :'end'::timestamptz
+), v as (
+  select distinct on (visit_id) cur, coalesce(referrer_domain, '') as src, url_path as page
+  from k where event_type = 1 order by visit_id, created_at
+), rows as (
+  select 'views' as name, cur, count(*) as n from k where event_type = 1 group by 2
+  union all
+  select 'visitors', cur, count(distinct session_id) from k where event_type = 1 group by 2
+  union all
+  select 'google', cur, count(*) from v where src ~ '(^|\\.)google\\.' group by 2
+  union all
+  select 'ai', cur, count(*) from v
+    where src ~ '(chatgpt|openai|perplexity|claude|gemini|copilot)' group by 2
+  union all
+  select 'category', cur, count(*) from v where page like '/jobs/category/%' group by 2
+  union all
+  select 'topic', cur, count(*) from v
+    where page ~ '^/jobs/(english-speaking|with-salary|internships)/?$' group by 2
+  union all
+  select 'event:' || event_name, cur, count(*) from k where event_type = 2 group by 1, 2
+)
+select name, coalesce(sum(n) filter (where cur), 0), coalesce(sum(n) filter (where not cur), 0)
+from rows group by 1;
+"""
+
+
+def midnight(day: dt.date) -> str:
+    return dt.datetime.combine(day, dt.time(), BERLIN).isoformat()
+
+
+def numbers(start: dt.date, mid: dt.date, end: dt.date) -> dict[str, tuple[int, int]]:
+    variables = {
+        "site": WEBSITE,
+        "start": midnight(start),
+        "mid": midnight(mid),
+        "end": midnight(end),
+    }
+    command = ["docker", "exec", "-i", "umami-db-1", "psql", "-U", "umami", "-d", "umami", "-AtF|"]
+    for name, value in variables.items():
+        command += ["-v", f"{name}={value}"]
+    out = subprocess.run(
+        command, input=SQL, capture_output=True, text=True, check=True, timeout=120
+    ).stdout
+    rows = (line.split("|") for line in out.splitlines() if line.count("|") == 2)
+    return {name: (int(now), int(before)) for name, now, before in rows}
+
+
+def delta(now: int, before: int) -> str:
+    if now == before:
+        return "="
+    if before == 0:
+        return "new"
+    return f"{(now - before) / before:+.0%}"
+
+
+Row = tuple[str, int, int | None, str | None]
+
+
+def collect(today: dt.date) -> tuple[str, list[Row]]:
+    """The period in words, and label, week, week before, change per row."""
+    end = today - dt.timedelta(today.weekday())
+    mid, start = end - dt.timedelta(7), end - dt.timedelta(14)
+    data = numbers(start, mid, end)
+    if not data.get("views", (0, 0))[0]:
+        raise RuntimeError("Umami has no page views for last week")
+
+    labels = [
+        ("Page views", "views"),
+        ("Visits from Google", "google"),
+        *((label, f"event:{event}") for label, event in EVENTS[:1]),
+        ("Visitors", "visitors"),
+        ("Visits from AI chats", "ai"),
+        ("Start: category page", "category"),
+        ("Start: new job lists", "topic"),
+        *((label, f"event:{event}") for label, event in EVENTS[1:]),
+    ]
+    rows: list[Row] = []
+    for i, (label, key) in enumerate(labels):
+        now, before = data.get(key, (0, 0))
+        if key == "visitors" and start < VISITORS_FROM:
+            if mid >= VISITORS_FROM:
+                rows.append((label, now, None, None))
+        elif now or before or i < 3:  # the first three are the large ones
+            rows.append((label, now, before, delta(now, before)))
+
+    last = end - dt.timedelta(1)
+    first = f"{mid.day}" if mid.month == last.month else f"{mid.day} {mid:%B}"
+    return f"{first} to {last.day} {last:%B %Y}", rows
+
+
+def headline(period: str, rows: list[Row]) -> str:
+    parts = (f"{label} {now:,} ({change})" for label, now, _, change in rows[:3])
+    return f"**databerlin.net, {period}**\n{' · '.join(parts)}"
+
+
+def table(rows: list[Row]) -> str:
+    lines = [f"{'':<21}{'week':>7}{'before':>8}{'change':>8}"]
+    for label, now, before, change in rows:
+        was = "-" if before is None else f"{before:,}"
+        lines.append(f"{label:<21}{now:>7,}{was:>8}{change or '-':>8}")
+    return "\n".join(["```", *lines, "```"])
+
+
+def draw(period: str, rows: list[Row]) -> str:
+    """Draw the image; returns its file name in the shared folder."""
+    name = "weekly.png"
+    (HOST_DIR / name).unlink(missing_ok=True)
+    subprocess.run(
+        ["docker", "exec", "-i", "hermes", "/opt/hermes/.venv/bin/python",
+         f"{HERMES_DIR}/draw.py", f"{HERMES_DIR}/{name}"],
+        input=json.dumps({"period": period, "rows": rows}),
+        capture_output=True, text=True, check=True, timeout=120,
+    )
+    return name
+
+
+def send(text: str, image: str | None = None) -> None:
+    if WEBHOOK_FILE.exists():
+        # The URL is a secret: through stdin, so it isn't in the process list.
+        command = ["curl", "-sS", "--fail", "-K", "-", "-o", "/dev/null",
+                   "--form-string", "payload_json=" + json.dumps({"content": text})]
+        if image:
+            command += ["-F", f"files[0]=@{HOST_DIR / image};type=image/png"]
+        config = f'url = "{WEBHOOK_FILE.read_text().strip()}"\n'
+        subprocess.run(command, input=config, text=True, check=True, timeout=120)
+        return
+    if image:
+        text += f"\nMEDIA:{HERMES_DIR}/{image}"
+    subprocess.run(
+        ["docker", "exec", "-i", "hermes", "hermes", "send", "--quiet", "--to", TARGET, "--file", "-"],
+        input=text, text=True, check=True, timeout=120,
+    )
+
+
+def main() -> None:
+    try:
+        period, rows = collect(dt.datetime.now(BERLIN).date())
+    except Exception as error:
+        detail = (getattr(error, "stderr", "") or str(error)).strip()[:300]
+        if "--print" not in sys.argv:
+            send(f"databerlin.net weekly numbers failed: {detail}")
+        sys.exit(detail)
+    text = headline(period, rows)
+    if "--print" in sys.argv:
+        print(text, table(rows), sep="\n")
+        return
+    try:
+        image = draw(period, rows)
+    except Exception as error:
+        print("no image:", getattr(error, "stderr", "") or error, file=sys.stderr)
+        send(f"{text}\n{table(rows)}")
+        return
+    send(text, image)
+
+
+if __name__ == "__main__":
+    main()

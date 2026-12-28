@@ -134,6 +134,13 @@ chmod +x /usr/local/bin/umami-backup
 CRON_LINE="45 2 * * * /usr/local/bin/umami-backup"
 (crontab -l 2>/dev/null | grep -v umami-backup; echo "$CRON_LINE") | crontab -
 
+# Weekly databerlin.net numbers to Discord, Mondays 06:00 UTC. No LLM.
+install -m 755 /tmp/databerlin-weekly /usr/local/bin/databerlin-weekly
+mkdir -p /root/.hermes/databerlin-weekly
+cp /tmp/databerlin-weekly-image/* /root/.hermes/databerlin-weekly/
+CRON_LINE="0 6 * * 1 /usr/local/bin/databerlin-weekly >> /var/log/databerlin-weekly.log 2>&1"
+(crontab -l 2>/dev/null | grep -v databerlin-weekly; echo "$CRON_LINE") | crontab -
+
 for i in $(seq 1 30); do
   curl -sf http://127.0.0.1:3001/api/heartbeat >/dev/null && break
   sleep 2
