@@ -20,6 +20,8 @@ NAME=databerlin-mailer
 HERE=$(cd "$(dirname "$0")" && pwd)
 ETC=/etc/$NAME
 
+# Made by setup-mail.sh, which owns the log; here so the service starts anyway.
+getent group postfix-log >/dev/null || groupadd --system postfix-log
 id -u $NAME >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $NAME
 
 install -m 755 -o root -g root "$HERE/$NAME" /usr/local/bin/$NAME
@@ -46,6 +48,8 @@ After=network.target postfix.service
 ExecStart=/usr/local/bin/databerlin-mailer
 User=databerlin-mailer
 Group=databerlin-mailer
+# To read /var/log/postfix for bounces, and nothing else there is to read with it.
+SupplementaryGroups=postfix-log
 LoadCredential=secret:/etc/databerlin-mailer/secret
 StateDirectory=databerlin-mailer
 StateDirectoryMode=0700

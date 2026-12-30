@@ -95,6 +95,7 @@ class Case(unittest.TestCase):
         self.addCleanup(self.smtp.server_close)
         self.addCleanup(self.smtp.shutdown)
         self.log = self.dir / "log"
+        (self.dir / "maillog").mkdir()
         self.start()
 
     def environment(self):
@@ -105,6 +106,7 @@ class Case(unittest.TestCase):
             "MAILER_ALLOW_FILE": str(self.allow_file),
             "MAILER_SOCKET": self.socket,
             "MAILER_SMTP_PORT": str(self.smtp.server_address[1]),
+            "MAILER_LOG_DIR": str(self.dir / "maillog"),
         }
         if self.cap is not None:
             env["MAILER_DAILY_CAP"] = str(self.cap)
@@ -136,11 +138,11 @@ class Case(unittest.TestCase):
         head, _, body = reply.partition(b"\r\n\r\n")
         return int(head.split()[1]), body
 
-    def post(self, body=None, *, path="/send", method="POST", secret=SECRET, age=0, signed=None, http=None, **fields):
+    def post(self, body=None, *, path="/send", method="POST", secret=SECRET, age=0, signed=None, signed_path=None, http=None, **fields):
         if body is None:
             body = json.dumps(self.mail(**fields)).encode()
         stamp = str(int(time.time()) - age)
-        signature = hmac.new(secret.encode(), stamp.encode() + b"." + (signed or body), hashlib.sha256).hexdigest()
+        signature = hmac.new(secret.encode(), f"{stamp}.{signed_path or path}.".encode() + (signed or body), hashlib.sha256).hexdigest()
         sent = {"Content-Length": str(len(body)), "X-Timestamp": stamp, "X-Signature": signature, **(http or {})}
         head = "".join(f"{name}: {value}\r\n" for name, value in sent.items() if value is not None)
         return self.raw(f"{method} {path} HTTP/1.1\r\nHost: x\r\n{head}\r\n".encode("latin-1") + body)
@@ -152,6 +154,15 @@ class Case(unittest.TestCase):
 
     def status(self, **kwargs):
         return self.post(**kwargs)[0]
+
+
+def line(queue, dsn="5.1.1", status="bounced", to=TO, daemon="smtp", said="550 5.1.1 no such user"):
+    """A delivery line as Postfix writes it."""
+    return (
+        f"Dec 30 12:00:00 mail postfix/{daemon}[123]: {queue}: to=<{to}>, relay=mx.example.org[192.0.2.1]:25, "
+        f"delay=1.2, delays=0.1/0/0.5/0.6, dsn={dsn}, status={status} (host mx.example.org[192.0.2.1] said: {said} "
+        "(in reply to RCPT TO command))\n"
+    )
 
 
 class Delivery(Case):
@@ -265,6 +276,12 @@ class Fields(Case):
             "group:a@example.org;", "a(comment)@example.org", "a@example.org" + "x" * 250, "", ["a@example.org"], None,
         ):
             self.assert_bad(to=to)
+
+    def test_the_same_address_rule_as_the_worker(self):
+        for to in ("a" * 65 + "@gmx.de", "a@gmx.d", "a@b.c"):
+            self.assert_bad(to=to)
+        for i, to in enumerate(("a" * 64 + "@gmx.de", "a@gmx.de", "a@b.co")):
+            self.assertEqual(self.status(id=f"ok{i}", to=to), 200, to)
 
     def test_only_the_two_unsubscribe_headers(self):
         for headers in ({"Bcc": "x@example.org"}, {"From": "x@example.org"}, {"list-unsubscribe": "<x>"}, ["x"], {"List-Unsubscribe": "<é>"}, {"List-Unsubscribe": "a" * 901}, {"List-Unsubscribe": 1}):
@@ -453,6 +470,207 @@ class Startup(Case):
 
     def test_a_cap_that_is_not_a_number(self):
         self.refuses(MAILER_DAILY_CAP="many")
+
+
+class Bounces(Case):
+    def send(self, key, queue):
+        self.smtp.data = f"250 2.0.0 Ok: queued as {queue}"
+        self.assertEqual(self.status(id=key), 200)
+
+    def write(self, *lines, name="mail.log"):
+        with (self.dir / "maillog" / name).open("a") as file:
+            file.write("".join(lines))
+
+    def bounces(self, after=0):
+        status, body = self.post(json.dumps({"after": after}).encode(), path="/bounces")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def ids(self, after=0):
+        return self.bounces(after)["ids"]
+
+    def test_a_bounce_comes_back_as_the_id_of_the_mail(self):
+        self.send("mail-a", "4AAAAAAAAAAA")
+        self.send("mail-b", "4BBBBBBBBBBB")
+        self.assertEqual(self.bounces(), {"ids": [], "cursor": 0})
+        self.write(line("4BBBBBBBBBBB"), line("4ZZZZZZZZZZZ"))
+        answer = self.bounces()
+        self.assertEqual(answer["ids"], ["mail-b"])
+        self.assertGreater(answer["cursor"], 0)
+
+    def test_only_refusals_about_the_address(self):
+        dead = ("5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10", "5.2.1")
+        other = ("5.0.0", "5.1.0", "5.1.7", "5.1.8", "5.1.100", "5.2.0", "5.2.2", "5.3.0", "5.4.4", "5.7.1", "4.1.1", "4.4.1", "2.0.0")
+        for i, dsn in enumerate(dead + other):
+            self.send(f"m{i}", f"QUEUE{i:05}")
+            self.write(line(f"QUEUE{i:05}", dsn=dsn))
+        self.assertEqual(self.ids(), [f"m{i}" for i in range(len(dead))])
+
+    def test_only_bounced_deliveries_of_the_smtp_client(self):
+        self.send("m", "QUEUEAAAAA")
+        self.write(
+            line("QUEUEAAAAA", status="deferred"),
+            line("QUEUEAAAAA", status="sent"),
+            line("QUEUEAAAAA", status="expired"),
+            line("QUEUEAAAAA", daemon="smtpd"),
+            line("QUEUEAAAAA", daemon="postlog"),
+            "Dec 30 12:00:00 mail postfix/smtp[1]: QUEUEAAAAA: host x said: 550 5.1.1 (in reply to DATA)\n",
+        )
+        self.assertEqual(self.ids(), [])
+
+    def test_the_other_server_cannot_fake_anything_in_its_reply(self):
+        self.send("victim", "QUEUEVICTIM")
+        self.send("hostile", "QUEUEHOSTILE")
+        fake = line("QUEUEVICTIM").rstrip("\n")
+        self.write(
+            line("QUEUEHOSTILE", dsn="4.0.0", status="deferred", said=fake),
+            line("QUEUEHOSTILE", dsn="5.7.1", said=fake),
+            line("QUEUEHOSTILE", dsn="5.7.1", said="x, dsn=5.1.1, status=bounced (y"),
+            line("QUEUEHOSTILE", status="sent", said="QUEUEVICTIM: to=<a@b.de>, dsn=5.1.1, status=bounced ("),
+            f"Dec 30 12:00:00 mail postfix/smtp[9]: warning: host said: {fake}\n",
+            "x" + line("QUEUEVICTIM"),
+        )
+        self.assertEqual(self.ids(), [])
+
+    def test_a_real_line_with_the_extra_fields(self):
+        self.send("m", "QUEUEAAAAA")
+        self.write(
+            "2026-12-30T12:00:00.123456+01:00 mail postfix/smtp[5]: QUEUEAAAAA: to=<a+b=c@x.de>, orig_to=<y@x.de>, "
+            "relay=none, conn_use=2, delay=0.1, delays=0.1/0/0/0, dsn=5.1.2, status=bounced (no such host)\n"
+        )
+        self.assertEqual(self.ids(), ["m"])
+
+    def test_a_half_written_line_waits(self):
+        self.send("m", "QUEUEAAAAA")
+        whole = line("QUEUEAAAAA")
+        self.write("Dec 30 11:00:00 mail postfix/qmgr[1]: start\n", whole[:60])
+        self.assertEqual(self.ids(), [])
+        self.write(whole[60:-1])
+        self.assertEqual(self.ids(), [])
+        self.write("\n")
+        self.assertEqual(self.ids(), ["m"])
+
+    def test_a_line_that_is_far_too_long_is_passed_over_whole(self):
+        self.send("m", "QUEUEAAAAA")
+        self.send("n", "QUEUEBBBBB")
+        # Its second piece looks like a line of its own.
+        self.write("first\n", "x" * 65536 + line("QUEUEAAAAA"), line("QUEUEBBBBB"))
+        self.assertEqual(self.ids(), ["n"])
+
+    def test_not_from_the_start_each_time_and_across_a_restart(self):
+        self.send("m", "QUEUEAAAAA")
+        self.write("first\n", line("QUEUEAAAAA"))
+        cursor = self.bounces()["cursor"]
+        db = sqlite3.connect(self.dir / "sent.db", isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute("DELETE FROM bounced")
+        self.start()
+        self.assertEqual(self.ids(), [], "the old line is not read again")
+        self.send("n", "QUEUEBBBBB")
+        self.write(line("QUEUEBBBBB"))
+        self.assertEqual(self.ids(cursor), ["n"])
+
+    def test_rotation(self):
+        for key in "abcd":
+            self.send(key, f"QUEUE{key * 5}")
+        log = self.dir / "maillog"
+        self.write("day one\n", line("QUEUEaaaaa"))
+        self.assertEqual(self.ids(), ["a"])
+        # Written after the last look, then renamed; postfix may still write to
+        # the old file until it is reloaded.
+        self.write(line("QUEUEbbbbb"))
+        (log / "mail.log").rename(log / "mail.log.1")
+        (log / "mail.log").touch()
+        self.assertEqual(self.ids(), ["a", "b"])
+        self.write(line("QUEUEccccc"), name="mail.log.1")
+        self.write("day two\n", line("QUEUEddddd"))
+        self.assertEqual(sorted(self.ids()), ["a", "b", "c", "d"])
+        (log / "mail.log.1").unlink()
+        self.ids()
+        db = sqlite3.connect(self.dir / "sent.db")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM logs").fetchone(), (1,))
+
+    def test_a_new_file_in_place_of_the_old_one_is_read_from_the_start(self):
+        self.send("m", "QUEUEAAAAA")
+        self.write("a long first line " + "y" * 500 + "\n")
+        self.ids()
+        (self.dir / "maillog" / "mail.log").write_text("new\n" + line("QUEUEAAAAA"))
+        self.assertEqual(self.ids(), ["m"])
+
+    def test_bounded_and_nothing_lost_before_the_cursor_moves(self):
+        for i in range(120):
+            self.send(f"m{i}", f"QUEUE{i:05}")
+        self.write("".join(line(f"QUEUE{i:05}") for i in range(120)))
+        first = self.bounces()
+        self.assertEqual(len(first["ids"]), 50)
+        self.assertEqual(self.bounces(), first, "a lost answer: asked again")
+        got, answer = list(first["ids"]), first
+        while answer["ids"]:
+            answer = self.bounces(answer["cursor"])
+            got += answer["ids"]
+        self.assertEqual(got, [f"m{i}" for i in range(120)])
+
+    def test_the_cursor_keeps_growing_after_a_rebuild(self):
+        self.send("m", "QUEUEAAAAA")
+        before = int(time.time() * 1000)
+        self.write(line("QUEUEAAAAA"))
+        self.assertGreaterEqual(self.bounces()["cursor"], before)
+
+    def test_a_reused_queue_id_means_the_newer_mail(self):
+        self.send("old", "QUEUEAAAAA")
+        self.send("new", "QUEUEAAAAA")
+        self.write(line("QUEUEAAAAA"))
+        self.assertEqual(self.ids(), ["new"])
+
+    def test_queue_ids_go_after_4_days_and_bounces_after_7(self):
+        self.send("m", "QUEUEAAAAA")
+        self.send("n", "QUEUEBBBBB")
+        self.write("first\n", line("QUEUEAAAAA"))
+        self.assertEqual(self.ids(), ["m"])
+        db = sqlite3.connect(self.dir / "sent.db", isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute("UPDATE queued SET at = at - 4 * 86400")
+        db.execute("UPDATE bounced SET at = at - 7 * 86400")
+        self.write(line("QUEUEBBBBB"))
+        self.assertEqual(self.ids(), [])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM queued").fetchone(), (0,))
+        self.assertNotIn(b"example", (self.dir / "sent.db").read_bytes())
+
+    def test_no_queue_id_in_the_reply_is_still_a_sent_mail(self):
+        self.smtp.data = "250 ok"
+        self.assertEqual(self.status(), 200)
+        self.assertEqual(self.ids(), [])
+
+    def test_no_log_yet_is_fine_but_no_directory_is_an_error(self):
+        self.assertEqual(self.ids(), [])
+        (self.dir / "maillog").rmdir()
+        self.assertEqual(self.status(body=b'{"after": 0}', path="/bounces"), 503)
+
+    def test_an_error_while_reading_loses_nothing(self):
+        self.send("m", "QUEUEAAAAA")
+        self.write("first\n", line("QUEUEAAAAA"))
+        (self.dir / "maillog" / "mail.log.1").mkdir()
+        self.assertEqual(self.status(body=b'{"after": 0}', path="/bounces"), 503)
+        (self.dir / "maillog" / "mail.log.1").rmdir()
+        self.assertEqual(self.ids(), ["m"])
+
+    def test_signed_requests_only_and_not_exchangeable(self):
+        ask = json.dumps({"after": 0}).encode()
+        mail = json.dumps(self.mail()).encode()
+        for kwargs in (
+            dict(body=ask, path="/bounces", secret="f" * 64),
+            dict(body=ask, path="/bounces", age=302),
+            dict(body=ask, path="/bounces", signed_path="/send"),
+            dict(body=mail, path="/send", signed_path="/bounces"),
+        ):
+            self.assertEqual(self.post(**kwargs), (401, b""), kwargs)
+        self.assertEqual(self.smtp.mails, [])
+
+    def test_only_a_cursor(self):
+        for body in (b"", b"{}", b"[0]", b'{"after": -1}', b'{"after": "0"}', b'{"after": true}', b'{"after": 1.5}', b'{"after": 0, "x": 1}', b'{"after": 9007199254740992}'):
+            self.assertEqual(self.status(body=body, path="/bounces"), 400, body)
+        self.assertEqual(self.status(path="/bounces", method="GET", body=b""), 404)
 
 
 if __name__ == "__main__":

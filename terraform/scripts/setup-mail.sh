@@ -74,11 +74,16 @@ postconf -e \
   "non_smtpd_milters = inet:127.0.0.1:8891" \
   "milter_default_action = tempfail" \
   "maillog_file = /var/log/postfix/mail.log" \
+  "enable_long_queue_ids = yes" \
   "maximal_queue_lifetime = 1d" \
   "bounce_queue_lifetime = 1d"
 # The log holds the addresses we send to: its own file, so that it goes after 7
 # days (databerlin.net's privacy notice says so) and not with the system logs.
-install -d -m 750 -o root -g adm /var/log/postfix
+# Its own group, so that databerlin-mailer reads this log (for bounces) and no
+# other, which group adm would allow. setgid: files postfix creates get it too.
+getent group postfix-log >/dev/null || groupadd --system postfix-log
+install -d -m 2750 -o root -g postfix-log /var/log/postfix
+find /var/log/postfix -maxdepth 1 -type f -name 'mail.log*' -exec chgrp postfix-log {} + -exec chmod 640 {} +
 cat > /etc/logrotate.d/databerlin-mail <<'CONF'
 /var/log/postfix/mail.log {
 	daily
@@ -86,7 +91,7 @@ cat > /etc/logrotate.d/databerlin-mail <<'CONF'
 	maxage 7
 	missingok
 	notifempty
-	create 640 root adm
+	create 640 root postfix-log
 	postrotate
 		/usr/sbin/postfix reload >/dev/null 2>&1 || true
 	endscript
