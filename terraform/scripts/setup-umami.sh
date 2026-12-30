@@ -28,6 +28,24 @@ TUNNEL_FILES_BEFORE=$(cat "$DIR/cloudflared/credentials.json" "$DIR/cloudflared/
 install -m 600 /root/.deploy-staging/umami-tunnel.json "$DIR/cloudflared/credentials.json"
 # cloudflared runs as uid 65532 (nonroot) in its image
 chown 65532:65532 "$DIR/cloudflared" "$DIR/cloudflared/credentials.json"
+# Optional second hostname: the job alert mails go to databerlin-mailer's socket
+# (setup-mailer.sh). Both lines stay empty without it.
+MAILER_INGRESS=""
+MAILER_COMPOSE=""
+if [ -n "${MAILER_HOSTNAME:-}" ]; then
+  # cloudflared runs as uid 65532: the mailer's group is all it gets, to connect.
+  MAILER_GID=$(getent group databerlin-mailer | cut -d: -f3) || { echo "run setup-mailer.sh first"; exit 1; }
+  MAILER_INGRESS="  - hostname: $MAILER_HOSTNAME
+    service: unix:/run/databerlin-mailer/http.sock
+    originRequest:
+      disableChunkedEncoding: true
+"
+  MAILER_COMPOSE="
+      - /run/databerlin-mailer:/run/databerlin-mailer:ro
+    group_add:
+      - \"$MAILER_GID\""
+fi
+
 cat > "$DIR/cloudflared/config.yml" <<EOF
 tunnel: $TUNNEL_ID
 credentials-file: /etc/cloudflared/credentials.json
@@ -35,7 +53,7 @@ no-autoupdate: true
 ingress:
   - hostname: $UMAMI_HOSTNAME
     service: http://umami:3000
-  - service: http_status:404
+${MAILER_INGRESS}  - service: http_status:404
 EOF
 
 cat > "$DIR/.env" <<EOF
@@ -88,7 +106,7 @@ services:
     restart: unless-stopped
     command: tunnel --config /etc/cloudflared/config.yml run
     volumes:
-      - ./cloudflared:/etc/cloudflared:ro
+      - ./cloudflared:/etc/cloudflared:ro$MAILER_COMPOSE
     depends_on:
       - umami
     mem_limit: 128m

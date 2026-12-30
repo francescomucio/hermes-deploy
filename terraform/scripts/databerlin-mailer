@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Takes databerlin.net's job alert mails over HTTPS and gives them to Postfix.
+
+Caller: databerlin.net's Worker, through the Cloudflare Tunnel. Listens on a UNIX
+socket only. It can send mail in the domain's name, so whatever is unclear is
+refused. Installed by setup-mailer.sh.
+
+POST /send, signed: X-Timestamp (unix seconds) and X-Signature, the hex
+HMAC-SHA256 of "<timestamp>.<body>". The log gets the status, nothing else.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import smtplib
+import socketserver
+import sqlite3
+import sys
+import threading
+import time
+import unicodedata
+from email.message import EmailMessage
+from email.policy import SMTP
+from email.utils import formatdate, make_msgid
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+DOMAIN = "databerlin.net"
+SENDER = f"jobs-alert@{DOMAIN}"
+FROM = f"Data Berlin <{SENDER}>"
+MAX_BODY = 256 * 1024
+MAX_SKEW = 300
+MEMORY = 24 * 3600
+# Shorter than the Worker's 10 s, so that it usually hears the outcome.
+SMTP_TIMEOUT = 8
+EXTRA_HEADERS = ("List-Unsubscribe", "List-Unsubscribe-Post")
+FIELDS = {"id", "to", "subject", "text", "html", "headers"}
+
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# One bare ASCII address: no name, no list, no quotes, no address literal.
+ADDRESS = re.compile(rf"{_ATOM}(?:\.{_ATOM})*@(?:{_LABEL}\.)+(?=[A-Za-z0-9-]*[A-Za-z]){_LABEL}")
+
+
+class Refused(Exception):
+    def __init__(self, status: int):
+        self.status = status
+
+
+def clean(value: object) -> str:
+    """A string that can be written as UTF-8 (lone surrogates become "?")."""
+    if not isinstance(value, str):
+        raise Refused(400)
+    return value.encode("utf-8", "replace").decode("utf-8")
+
+
+def header_value(value: object, limit: int) -> str:
+    text = clean(value)
+    # Cc holds CR, LF and NUL; Zl and Zp are Unicode's own line breaks.
+    if not text or len(text) > limit or any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in text):
+        raise Refused(400)
+    return text
+
+
+def parse(body: bytes) -> dict:
+    """The request as checked values. Anything unexpected is a 400."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Refused(400) from None
+    if not isinstance(data, dict) or not FIELDS >= set(data):
+        raise Refused(400)
+    key, to = data.get("id"), data.get("to")
+    if not isinstance(key, str) or not ID.fullmatch(key):
+        raise Refused(400)
+    if not isinstance(to, str) or len(to) > 254 or not ADDRESS.fullmatch(to):
+        raise Refused(400)
+    headers = data.get("headers", {})
+    if not isinstance(headers, dict) or not set(headers) <= set(EXTRA_HEADERS):
+        raise Refused(400)
+    extra = {name: header_value(value, 900) for name, value in headers.items()}
+    # These two are written as they are, so they must be ASCII already.
+    if not all(value.isascii() for value in extra.values()):
+        raise Refused(400)
+    mail = {
+        "id": key,
+        "to": to,
+        "subject": header_value(data.get("subject"), 500),
+        "text": clean(data.get("text")),
+        "html": clean(data["html"]) if "html" in data else None,
+        "headers": extra,
+    }
+    if "\0" in mail["text"] + (mail["html"] or ""):
+        raise Refused(400)
+    return mail
+
+
+def compose(mail: dict) -> bytes:
+    message = EmailMessage(policy=SMTP)
+    message["From"] = FROM
+    message["To"] = mail["to"]
+    message["Subject"] = mail["subject"]
+    message["Date"] = formatdate(usegmt=True)
+    message["Message-ID"] = make_msgid(domain=DOMAIN)
+    message.set_content(mail["text"], cte="quoted-printable")
+    if mail["html"] is not None:
+        message.add_alternative(mail["html"], subtype="html", cte="quoted-printable")
+    # Not through EmailMessage: it turns a long link into =?utf-8?...?= words,
+    # and then no mail program can unsubscribe with it.
+    extra = "".join(f"{name}: {value}\r\n" for name, value in mail["headers"].items())
+    return extra.encode("ascii") + message.as_bytes()
+
+
+class Mailer:
+    def __init__(self, secret: bytes, state_dir: Path, allow_file: Path, smtp_port: int, daily_cap: int):
+        self.secret = secret
+        self.allow_file = allow_file
+        self.smtp_port = smtp_port
+        self.daily_cap = daily_cap
+        # One mail at a time: two requests with one id can't both send, and the
+        # cap is exact. The volume is a few mails a minute.
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(state_dir / "sent.db", isolation_level=None, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY, at INTEGER NOT NULL, ok INTEGER NOT NULL)")
+
+    def authentic(self, timestamp: str, signature: str, body: bytes) -> bool:
+        if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(time.time() - int(timestamp)) > MAX_SKEW:
+            return False
+        expected = hmac.new(self.secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected.encode(), signature.encode("utf-8", "replace"))
+
+    def allowed(self, to: str) -> bool:
+        """Read every time, so a change needs no restart. No file: nobody."""
+        try:
+            lines = self.allow_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        entries = {line.strip().lower() for line in lines}
+        return "*" in entries or to.lower() in entries
+
+    def deliver(self, mail: dict) -> None:
+        """Returns when Postfix has the mail, now or in the last 24 hours."""
+        if not self.allowed(mail["to"]):
+            raise Refused(403)
+        message = compose(mail)
+        key = hashlib.sha256(mail["id"].encode()).hexdigest()
+        with self.lock:
+            now = int(time.time())
+            self.db.execute("DELETE FROM sent WHERE at <= ?", (now - MEMORY,))
+            if self.db.execute("SELECT 1 FROM sent WHERE id = ? AND ok = 1", (key,)).fetchone():
+                return
+            if self.db.execute("SELECT COUNT(*) FROM sent WHERE ok = 1").fetchone()[0] >= self.daily_cap:
+                raise Refused(429)
+            # Before sending: a database that can't be written stops the mail,
+            # instead of letting mails out that nobody counts.
+            self.db.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, 0)", (key, now))
+            try:
+                self.hand_over(mail["to"], message)
+            except Exception:
+                self.db.execute("DELETE FROM sent WHERE id = ?", (key,))
+                raise
+            self.db.execute("UPDATE sent SET ok = 1 WHERE id = ?", (key,))
+
+    def hand_over(self, to: str, message: bytes) -> None:
+        smtp = None
+        try:
+            smtp = smtplib.SMTP("127.0.0.1", self.smtp_port, local_hostname="localhost", timeout=SMTP_TIMEOUT)
+            smtp.sendmail(SENDER, [to], message)
+        except smtplib.SMTPRecipientsRefused as error:
+            code, reply = error.recipients[to]
+            # Only "this address can't get mail" is for good. 5.7.x is a refusal
+            # by policy (our setup), and must not mark the address as bounced.
+            permanent = 500 <= code < 600 and not reply.startswith(b"5.7.")
+            raise Refused(422 if permanent else 503) from None
+        except (OSError, smtplib.SMTPException):
+            raise Refused(503) from None
+        finally:
+            # An error from here on must not undo a mail Postfix already took.
+            if smtp:
+                try:
+                    smtp.quit()
+                except (OSError, smtplib.SMTPException):
+                    smtp.close()
+
+
+BODIES = {200: b'{"ok":true}', 422: b'{"permanent":true}'}
+
+
+def log(line: str) -> None:
+    print(line, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+    server: "Server"
+
+    def reply(self, status: int, error: str = "") -> None:
+        log(f"status={status}" + (f" error={error}" if error else ""))
+        body = BODIES.get(status, b"")
+        self.send_response_only(status)
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        # The standard pages repeat the request. Unknown methods are a 404 too.
+        self.close_connection = True
+        self.reply(404 if code == 501 else int(code))
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        failed = ""
+        try:
+            self.send_mail()
+            status = 200
+        except Refused as refusal:
+            status = refusal.status
+        except Exception as error:
+            # The type only: a message could hold the address.
+            status, failed = 500, type(error).__name__
+        self.reply(status, failed)
+
+    def send_mail(self) -> None:
+        if self.path != "/send":
+            raise Refused(404)
+        lengths = self.headers.get_all("content-length", [])
+        if "transfer-encoding" in self.headers or len(lengths) != 1:
+            raise Refused(411)
+        if not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+            raise Refused(400)
+        length = int(lengths[0])
+        if length > MAX_BODY:
+            raise Refused(413)
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise Refused(400)
+        mailer = self.server.mailer
+        # Before the JSON is read: strangers don't reach the parser.
+        if not mailer.authentic(self.headers.get("x-timestamp", ""), self.headers.get("x-signature", ""), body):
+            raise Refused(401)
+        mailer.deliver(parse(body))
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path: str, mailer: Mailer):
+        self.mailer = mailer
+        Path(path).unlink(missing_ok=True)
+        # The socket is for this user and its group (cloudflared), nobody else.
+        old = os.umask(0o117)
+        try:
+            super().__init__(path, Handler)
+        finally:
+            os.umask(old)
+
+    def handle_error(self, request, client_address):
+        log(f"error={type(sys.exc_info()[1]).__name__}")
+
+
+def main() -> None:
+    try:
+        secret = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "secret").read_bytes().strip()
+    except (KeyError, OSError):
+        sys.exit("no secret: the service needs LoadCredential=secret:<file>")
+    if len(secret) < 32:
+        sys.exit("the secret is shorter than 32 characters")
+    mailer = Mailer(
+        secret,
+        Path(os.environ.get("STATE_DIRECTORY", "/var/lib/databerlin-mailer")),
+        Path(os.environ.get("MAILER_ALLOW_FILE", "/etc/databerlin-mailer/allow")),
+        int(os.environ.get("MAILER_SMTP_PORT", "25")),
+        int(os.environ.get("MAILER_DAILY_CAP", "400")),
+    )
+    with Server(os.environ.get("MAILER_SOCKET", "/run/databerlin-mailer/http.sock"), mailer) as server:
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

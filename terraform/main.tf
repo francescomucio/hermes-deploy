@@ -631,6 +631,69 @@ resource "cloudflare_dns_record" "umami" {
   comment = "Umami on the hermes VPS (Cloudflare Tunnel, managed by Terraform)"
 }
 
+# Job alert mails (optional): databerlin.net's Worker posts them to
+# databerlin-mailer on this server, through the same tunnel (and so only with
+# Umami, which runs cloudflared).
+locals {
+  mailer_enabled = var.mailer_hostname != ""
+  mailer_zone    = join(".", slice(split(".", var.mailer_hostname), max(0, length(split(".", var.mailer_hostname)) - 2), length(split(".", var.mailer_hostname))))
+}
+
+data "cloudflare_zone" "mailer" {
+  count  = local.mailer_enabled ? 1 : 0
+  filter = { name = local.mailer_zone }
+}
+
+resource "cloudflare_dns_record" "mailer" {
+  count   = local.mailer_enabled ? 1 : 0
+  zone_id = data.cloudflare_zone.mailer[0].zone_id
+  name    = var.mailer_hostname
+  type    = "CNAME"
+  content = "${one(cloudflare_zero_trust_tunnel_cloudflared.hermes[*].id)}.cfargotunnel.com"
+  proxied = true
+  ttl     = 1
+  comment = "Job alert mails to the hermes VPS (Cloudflare Tunnel, managed by Terraform)"
+
+  lifecycle {
+    precondition {
+      condition     = local.umami_enabled
+      error_message = "mailer_hostname needs umami_hostname: the tunnel runs next to Umami."
+    }
+  }
+}
+
+resource "null_resource" "hermes_mailer" {
+  count = local.mailer_enabled ? 1 : 0
+
+  triggers = {
+    server_id   = hcloud_server.hermes.id
+    script_hash = sha256(join("", [for f in ["setup-mailer.sh", "databerlin-mailer"] : filesha256("${path.module}/scripts/${f}")]))
+  }
+
+  depends_on = [null_resource.hermes_setup]
+
+  connection {
+    type        = "ssh"
+    host        = hcloud_server.hermes.ipv4_address
+    user        = "root"
+    private_key = var.deploy_key
+  }
+
+  provisioner "file" {
+    source      = "${path.module}/scripts/setup-mailer.sh"
+    destination = "/tmp/setup-mailer.sh"
+  }
+
+  provisioner "file" {
+    source      = "${path.module}/scripts/databerlin-mailer"
+    destination = "/tmp/databerlin-mailer"
+  }
+
+  provisioner "remote-exec" {
+    inline = ["chmod +x /tmp/setup-mailer.sh && /tmp/setup-mailer.sh"]
+  }
+}
+
 resource "local_file" "umami_env" {
   count           = local.umami_enabled ? 1 : 0
   filename        = "${path.module}/.rendered/umami.env"
@@ -640,7 +703,7 @@ resource "local_file" "umami_env" {
     UMAMI_APP_SECRET=${var.umami_app_secret}
     UMAMI_HASH_SALT=${var.umami_hash_salt}
     UMAMI_DB_PASSWORD=${var.umami_db_password}
-    TUNNEL_ID=${cloudflare_zero_trust_tunnel_cloudflared.hermes[0].id}
+    TUNNEL_ID=${cloudflare_zero_trust_tunnel_cloudflared.hermes[0].id}${local.mailer_enabled ? "\nMAILER_HOSTNAME=${var.mailer_hostname}" : ""}
   EOF
 }
 
@@ -667,7 +730,8 @@ resource "null_resource" "hermes_umami" {
     weekly_hash = sha256(join("", [for f in ["databerlin-weekly", "databerlin-weekly-image/draw.py", "databerlin-weekly-image/logo.png"] : filesha256("${path.module}/scripts/${f}")]))
   }
 
-  depends_on = [null_resource.hermes_setup, null_resource.hermes_backups]
+  # The mailer first: cloudflared needs its group and its socket's directory.
+  depends_on = [null_resource.hermes_setup, null_resource.hermes_backups, null_resource.hermes_mailer]
 
   connection {
     type        = "ssh"
