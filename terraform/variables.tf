@@ -201,7 +201,7 @@ variable "umami_hostname" {
 }
 
 variable "mailer_hostname" {
-  description = "Public hostname where databerlin.net's Worker posts job alert mails (scripts/databerlin-mailer). Optional — nothing is installed when unset. Needs umami_hostname (same Cloudflare Tunnel) and, on the server, scripts/setup-mail.sh and an allow file (see scripts/setup-mailer.sh). The zone is the last two labels."
+  description = "Public hostname where databerlin.net's Worker posts job alert mails (scripts/databerlin-mailer). Optional — nothing is installed when unset. Needs umami_hostname (same Cloudflare Tunnel) and, on the server, an allow file (see scripts/setup-mailer.sh). The zone is the last two labels."
   type        = string
   default     = ""
 

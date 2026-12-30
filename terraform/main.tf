@@ -670,7 +670,7 @@ resource "null_resource" "hermes_mailer" {
     script_hash = sha256(join("", [for f in ["setup-mailer.sh", "databerlin-mailer"] : filesha256("${path.module}/scripts/${f}")]))
   }
 
-  depends_on = [null_resource.hermes_setup]
+  depends_on = [null_resource.hermes_mail]
 
   connection {
     type        = "ssh"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The receiver for databerlin.net's job alert mails (databerlin-mailer): the
 # Worker posts to it through the Cloudflare Tunnel, it hands the mail to the
-# local Postfix (setup-mail.sh, run that too). Run as root on hermes with
+# local Postfix (setup-mail.sh). Run as root on hermes with
 # databerlin-mailer next to this file; safe to run again. Terraform does that
 # when mailer_hostname is set.
 #

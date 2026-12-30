@@ -73,8 +73,25 @@ postconf -e \
   "smtpd_milters = inet:127.0.0.1:8891" \
   "non_smtpd_milters = inet:127.0.0.1:8891" \
   "milter_default_action = tempfail" \
+  "maillog_file = /var/log/postfix/mail.log" \
   "maximal_queue_lifetime = 1d" \
   "bounce_queue_lifetime = 1d"
+# The log holds the addresses we send to: its own file, so that it goes after 7
+# days (databerlin.net's privacy notice says so) and not with the system logs.
+install -d -m 750 -o root -g adm /var/log/postfix
+cat > /etc/logrotate.d/databerlin-mail <<'CONF'
+/var/log/postfix/mail.log {
+	daily
+	rotate 6
+	maxage 7
+	missingok
+	notifempty
+	create 640 root adm
+	postrotate
+		/usr/sbin/postfix reload >/dev/null 2>&1 || true
+	endscript
+}
+CONF
 # This script owns /etc/aliases: add names here, not on the server. Cron and
 # system mail had nowhere to go before Postfix either.
 cat > /etc/aliases <<'CONF'

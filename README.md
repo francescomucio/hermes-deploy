@@ -560,6 +560,7 @@ hermes-deploy/
         ├── setup-hermes.sh             # Core: pull image, .env/compose, start, crons
         ├── setup-home-vpn.sh           # wireproxy + gost front proxy + health check/alerts
         ├── setup-mail.sh               # Send-only Postfix + DKIM for databerlin.net's job alerts
+        ├── setup-mailer.sh             # Optional: takes job alert mails from databerlin.net through the tunnel
         ├── setup-searxng.sh            # SearXNG settings (single source of the engine list)
         ├── setup-camofox.sh            # Camofox browser container
         ├── setup-dario.sh              # Optional dario router container
@@ -572,7 +573,7 @@ hermes-deploy/
 Each part of the server setup is its own `null_resource` in `main.tf`, re-run only when its
 own script or its own rendered env file (`terraform/.rendered/hermes-<part>.env`, only the
 variables that part needs) changes: `hermes_setup` (core + `restore-backup.sh`),
-`hermes_home_vpn`, `hermes_mail`, `hermes_searxng`, `hermes_camofox`, `hermes_dario`, plus the older
+`hermes_home_vpn`, `hermes_mail`, `hermes_mailer` (optional), `hermes_searxng`, `hermes_camofox`, `hermes_dario`, plus the older
 `hermes_profiles`, `hermes_backups`, `hermes_snapshot`, `hermes_umami`, … So a VPN key rotation
 or a SearXNG engine change is a small `terraform apply` that doesn't restart the bots — don't
 run the scripts by hand, or Terraform's state stops matching the server.
