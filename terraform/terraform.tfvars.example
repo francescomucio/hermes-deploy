@@ -87,6 +87,10 @@ cloudflare_api_token = "your-cloudflare-api-token"
 # umami_hash_salt   = ""  # openssl rand -hex 32, or the old install's value
 # umami_db_password = ""  # openssl rand -hex 32
 
+# Optional: where databerlin.net's Worker posts job alert mails. Needs Umami
+# (same tunnel); see scripts/setup-mailer.sh for the steps on the server.
+# mailer_hostname = "alert-mail.example.com"
+
 # Self-hosted GitHub Actions runners (optional), for private repos only. Tokens are
 # fine-grained PATs created by hand: see the github_runners description in variables.tf.
 # github_runners = {

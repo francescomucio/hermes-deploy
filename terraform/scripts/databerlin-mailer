@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Takes databerlin.net's job alert mails over HTTPS and gives them to Postfix.
+
+Caller: databerlin.net's Worker, through the Cloudflare Tunnel. Listens on a UNIX
+socket only. It can send mail in the domain's name, so whatever is unclear is
+refused. Installed by setup-mailer.sh.
+
+POST /send takes one mail. POST /bounces {"after": cursor} answers with the ids
+of mails that the other side later refused because the address is dead, read
+from Postfix's log. Both are signed: X-Timestamp (unix seconds) and X-Signature,
+the hex HMAC-SHA256 of "<timestamp>.<path>.<body>", so that a signature for one
+path is no use on the other. Our own log gets the status, nothing else.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import smtplib
+import socketserver
+import sqlite3
+import sys
+import threading
+import time
+import unicodedata
+from email.message import EmailMessage
+from email.policy import SMTP
+from email.utils import formatdate, make_msgid
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+DOMAIN = "databerlin.net"
+SENDER = f"jobs-alert@{DOMAIN}"
+FROM = f"Data Berlin <{SENDER}>"
+MAX_BODY = 256 * 1024
+MAX_SKEW = 300
+MEMORY = 24 * 3600
+# Mail waits a day in the queue at most; after that its queue id is of no use.
+QUEUE_MEMORY = 4 * 24 * 3600
+# As long as Postfix's log: a Worker that was away still learns of them.
+BOUNCE_MEMORY = 7 * 24 * 3600
+BOUNCES_PER_ANSWER = 50
+MAX_LINE = 64 * 1024
+# Refusals about the address itself: unknown, no such host, bad, moved, takes no
+# mail (null MX), disabled. Not policy (5.7), network (5.4), a full box (5.2.2)
+# or an unclear 5.0.0. Some servers answer 5.1.1 to mail they think is spam:
+# that can't be told apart here.
+DEAD = {b"5.1.1", b"5.1.2", b"5.1.3", b"5.1.6", b"5.1.10", b"5.2.1"}
+# One delivery line of Postfix, from its very start. The other server's words
+# are only ever in the brackets after "status=", which this does not read, so
+# they can't fake a queue id, a dsn or a status.
+BOUNCED = re.compile(
+    rb"(?:[A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+-]+) [^ ]+ "
+    rb"postfix/smtp\[[0-9]+\]: ([A-Za-z0-9]{6,20}): to=<[^<> ]*>, (?:orig_to=<[^<> ]*>, )?"
+    rb"relay=[^ ,()]+, (?:conn_use=[0-9]+, )?delay=[0-9.]+, delays=[0-9./]+, "
+    rb"dsn=([0-9]\.[0-9]{1,3}\.[0-9]{1,3}), status=bounced \("
+)
+QUEUED = re.compile(rb"queued as ([A-Za-z0-9]{6,20})\b")
+# Shorter than the Worker's 10 s, so that it usually hears the outcome.
+SMTP_TIMEOUT = 8
+EXTRA_HEADERS = ("List-Unsubscribe", "List-Unsubscribe-Post")
+FIELDS = {"id", "to", "subject", "text", "html", "headers"}
+
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# One bare ASCII address: no name, no list, no quotes, no address literal. At most
+# 64 characters before the @, at least two in the last label. The Worker's
+# alerts/email.js has the same rule.
+ADDRESS = re.compile(
+    rf"(?=[^@]{{1,64}}@){_ATOM}(?:\.{_ATOM})*@(?:{_LABEL}\.)+"
+    r"(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]"
+)
+
+
+class Refused(Exception):
+    def __init__(self, status: int):
+        self.status = status
+
+
+def clean(value: object) -> str:
+    """A string that can be written as UTF-8 (lone surrogates become "?")."""
+    if not isinstance(value, str):
+        raise Refused(400)
+    return value.encode("utf-8", "replace").decode("utf-8")
+
+
+def header_value(value: object, limit: int) -> str:
+    text = clean(value)
+    # Cc holds CR, LF and NUL; Zl and Zp are Unicode's own line breaks.
+    if not text or len(text) > limit or any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in text):
+        raise Refused(400)
+    return text
+
+
+def parse(body: bytes) -> dict:
+    """The request as checked values. Anything unexpected is a 400."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Refused(400) from None
+    if not isinstance(data, dict) or not FIELDS >= set(data):
+        raise Refused(400)
+    key, to = data.get("id"), data.get("to")
+    if not isinstance(key, str) or not ID.fullmatch(key):
+        raise Refused(400)
+    if not isinstance(to, str) or len(to) > 254 or not ADDRESS.fullmatch(to):
+        raise Refused(400)
+    headers = data.get("headers", {})
+    if not isinstance(headers, dict) or not set(headers) <= set(EXTRA_HEADERS):
+        raise Refused(400)
+    extra = {name: header_value(value, 900) for name, value in headers.items()}
+    # These two are written as they are, so they must be ASCII already.
+    if not all(value.isascii() for value in extra.values()):
+        raise Refused(400)
+    mail = {
+        "id": key,
+        "to": to,
+        "subject": header_value(data.get("subject"), 500),
+        "text": clean(data.get("text")),
+        "html": clean(data["html"]) if "html" in data else None,
+        "headers": extra,
+    }
+    if "\0" in mail["text"] + (mail["html"] or ""):
+        raise Refused(400)
+    return mail
+
+
+def parse_after(body: bytes) -> int:
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Refused(400) from None
+    if not isinstance(data, dict) or set(data) != {"after"}:
+        raise Refused(400)
+    after = data["after"]
+    if type(after) is not int or not 0 <= after < 2**53:
+        raise Refused(400)
+    return after
+
+
+def new_lines(file, offset: int):
+    """(line, offset after it) for the complete lines from `offset` on. A line
+    still being written waits; one that is far too long is passed over whole."""
+    file.seek(offset)
+    position, too_long = offset, False
+    while chunk := file.readline(MAX_LINE):
+        position += len(chunk)
+        if chunk.endswith(b"\n"):
+            yield (b"" if too_long else chunk), position
+            too_long = False
+        elif len(chunk) == MAX_LINE:
+            too_long = True
+        else:
+            return
+
+
+def compose(mail: dict) -> bytes:
+    message = EmailMessage(policy=SMTP)
+    message["From"] = FROM
+    message["To"] = mail["to"]
+    message["Subject"] = mail["subject"]
+    message["Date"] = formatdate(usegmt=True)
+    message["Message-ID"] = make_msgid(domain=DOMAIN)
+    message.set_content(mail["text"], cte="quoted-printable")
+    if mail["html"] is not None:
+        message.add_alternative(mail["html"], subtype="html", cte="quoted-printable")
+    # Not through EmailMessage: it turns a long link into =?utf-8?...?= words,
+    # and then no mail program can unsubscribe with it.
+    extra = "".join(f"{name}: {value}\r\n" for name, value in mail["headers"].items())
+    return extra.encode("ascii") + message.as_bytes()
+
+
+class Mailer:
+    def __init__(self, secret: bytes, state_dir: Path, allow_file: Path, smtp_port: int, daily_cap: int, log_dir: Path):
+        self.log_dir = log_dir
+        self.secret = secret
+        self.allow_file = allow_file
+        self.smtp_port = smtp_port
+        self.daily_cap = daily_cap
+        # One mail at a time: two requests with one id can't both send, and the
+        # cap is exact. The volume is a few mails a minute.
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(state_dir / "sent.db", isolation_level=None, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY, at INTEGER NOT NULL, ok INTEGER NOT NULL)")
+        # For bounces: which mail a queue id was, the dead ones, and how far each
+        # log file is read. Ids are the Worker's HMACs; no address is stored.
+        self.db.execute("CREATE TABLE IF NOT EXISTS queued (queue TEXT PRIMARY KEY, id TEXT NOT NULL, at INTEGER NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS bounced (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS logs (first TEXT PRIMARY KEY, offset INTEGER NOT NULL)")
+
+    def authentic(self, timestamp: str, path: str, signature: str, body: bytes) -> bool:
+        if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(time.time() - int(timestamp)) > MAX_SKEW:
+            return False
+        expected = hmac.new(self.secret, f"{timestamp}.{path}.".encode() + body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected.encode(), signature.encode("utf-8", "replace"))
+
+    def allowed(self, to: str) -> bool:
+        """Read every time, so a change needs no restart. No file: nobody."""
+        try:
+            lines = self.allow_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        entries = {line.strip().lower() for line in lines}
+        return "*" in entries or to.lower() in entries
+
+    def deliver(self, mail: dict) -> None:
+        """Returns when Postfix has the mail, now or in the last 24 hours."""
+        if not self.allowed(mail["to"]):
+            raise Refused(403)
+        message = compose(mail)
+        key = hashlib.sha256(mail["id"].encode()).hexdigest()
+        with self.lock:
+            now = int(time.time())
+            self.db.execute("DELETE FROM sent WHERE at <= ?", (now - MEMORY,))
+            if self.db.execute("SELECT 1 FROM sent WHERE id = ? AND ok = 1", (key,)).fetchone():
+                return
+            if self.db.execute("SELECT COUNT(*) FROM sent WHERE ok = 1").fetchone()[0] >= self.daily_cap:
+                raise Refused(429)
+            # Before sending: a database that can't be written stops the mail,
+            # instead of letting mails out that nobody counts.
+            self.db.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, 0)", (key, now))
+            try:
+                queue = self.hand_over(mail["to"], message)
+            except Exception:
+                self.db.execute("DELETE FROM sent WHERE id = ?", (key,))
+                raise
+            self.db.execute("UPDATE sent SET ok = 1 WHERE id = ?", (key,))
+            if queue:
+                self.db.execute("INSERT OR REPLACE INTO queued VALUES (?, ?, ?)", (queue, mail["id"], now))
+
+    def hand_over(self, to: str, message: bytes) -> str | None:
+        """Returns the queue id Postfix gave the mail, if it named one."""
+        smtp = None
+        try:
+            smtp = smtplib.SMTP("127.0.0.1", self.smtp_port, local_hostname="localhost", timeout=SMTP_TIMEOUT)
+            smtp.ehlo_or_helo_if_needed()
+            code, reply = smtp.mail(SENDER)
+            if code != 250:
+                raise Refused(503)
+            code, reply = smtp.rcpt(to)
+            if code not in (250, 251):
+                # Only "this address can't get mail" is for good. 5.7.x is a refusal
+                # by policy (our setup), and must not mark the address as bounced.
+                permanent = 500 <= code < 600 and not reply.startswith(b"5.7.")
+                raise Refused(422 if permanent else 503)
+            code, reply = smtp.data(message)
+            if code != 250:
+                raise Refused(503)
+            queued = QUEUED.search(reply)
+            return queued[1].decode() if queued else None
+        except (OSError, smtplib.SMTPException):
+            raise Refused(503) from None
+        finally:
+            # An error from here on must not undo a mail Postfix already took.
+            if smtp:
+                try:
+                    smtp.quit()
+                except (OSError, smtplib.SMTPException):
+                    smtp.close()
+
+    def read_log(self, now: int) -> None:
+        """Notes the bounces that are new in the log, rotated files included."""
+        # listdir, not glob: a directory we can't read must be an error.
+        names = [n for n in os.listdir(self.log_dir) if re.fullmatch(r"mail\.log(\.[0-9]+)?", n)]
+        seen = []
+        for name in names:
+            try:
+                file = open(self.log_dir / name, "rb")
+            except FileNotFoundError:
+                continue  # rotated away just now
+            with file:
+                # A file is known by its first line: it stays when the file is
+                # renamed, and a new file can get an old one's inode.
+                first = file.readline(MAX_LINE)
+                if not first.endswith(b"\n"):
+                    continue
+                key = hashlib.sha256(first).hexdigest()
+                seen.append(key)
+                row = self.db.execute("SELECT offset FROM logs WHERE first = ?", (key,)).fetchone()
+                offset = row[0] if row else 0
+                for line, offset in new_lines(file, offset):
+                    found = BOUNCED.match(line)
+                    if found and found[2] in DEAD:
+                        self.note_bounce(found[1].decode(), now)
+                self.db.execute("INSERT OR REPLACE INTO logs VALUES (?, ?)", (key, offset))
+        self.db.execute(f"DELETE FROM logs WHERE first NOT IN ({','.join('?' * len(seen))})", seen)
+
+    def note_bounce(self, queue: str, now: int) -> None:
+        row = self.db.execute("SELECT id FROM queued WHERE queue = ?", (queue,)).fetchone()
+        if row:
+            # The cursor is the time, so it keeps growing on a rebuilt server,
+            # where the Worker still holds the old one.
+            self.db.execute(
+                "INSERT OR IGNORE INTO bounced SELECT max(?, COALESCE(max(seq), 0) + 1), ?, ? FROM bounced",
+                (time.time_ns() // 1_000_000, row[0], now),
+            )
+
+    def bounces(self, after: int) -> dict:
+        """The ids after the cursor, oldest first. Nothing is dropped on asking:
+        the Worker moves its cursor when it has dealt with them."""
+        with self.lock:
+            now = int(time.time())
+            # In one transaction: the place in the log moves only with its bounces.
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute("DELETE FROM queued WHERE at <= ?", (now - QUEUE_MEMORY,))
+                self.db.execute("DELETE FROM bounced WHERE at <= ?", (now - BOUNCE_MEMORY,))
+                self.read_log(now)
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            rows = self.db.execute(
+                "SELECT seq, id FROM bounced WHERE seq > ? ORDER BY seq LIMIT ?", (after, BOUNCES_PER_ANSWER)
+            ).fetchall()
+        return {"ids": [i for _, i in rows], "cursor": rows[-1][0] if rows else after}
+
+
+BODIES = {200: b'{"ok":true}', 422: b'{"permanent":true}'}
+
+
+def log(line: str) -> None:
+    print(line, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+    server: "Server"
+
+    def reply(self, status: int, error: str = "", body: bytes | None = None) -> None:
+        log(f"status={status}" + (f" error={error}" if error else ""))
+        body = BODIES.get(status, b"") if body is None else body
+        self.send_response_only(status)
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        # The standard pages repeat the request. Unknown methods are a 404 too.
+        self.close_connection = True
+        self.reply(404 if code == 501 else int(code))
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        failed, answer = "", None
+        try:
+            answer = self.handle_post()
+            status = 200
+        except Refused as refusal:
+            status = refusal.status
+        except Exception as error:
+            # The type only: a message could hold the address.
+            status, failed = 500, type(error).__name__
+        self.reply(status, failed, answer)
+
+    def handle_post(self) -> bytes | None:
+        """The body of a 200; None for the usual one."""
+        if self.path not in ("/send", "/bounces"):
+            raise Refused(404)
+        lengths = self.headers.get_all("content-length", [])
+        if "transfer-encoding" in self.headers or len(lengths) != 1:
+            raise Refused(411)
+        if not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+            raise Refused(400)
+        length = int(lengths[0])
+        if length > MAX_BODY:
+            raise Refused(413)
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise Refused(400)
+        mailer = self.server.mailer
+        # Before the JSON is read: strangers don't reach the parser.
+        stamp, signature = self.headers.get("x-timestamp", ""), self.headers.get("x-signature", "")
+        if not mailer.authentic(stamp, self.path, signature, body):
+            raise Refused(401)
+        if self.path == "/send":
+            mailer.deliver(parse(body))
+            return None
+        try:
+            return json.dumps(mailer.bounces(parse_after(body))).encode()
+        except OSError:
+            raise Refused(503) from None  # the log can't be read
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path: str, mailer: Mailer):
+        self.mailer = mailer
+        Path(path).unlink(missing_ok=True)
+        # The socket is for this user and its group (cloudflared), nobody else.
+        old = os.umask(0o117)
+        try:
+            super().__init__(path, Handler)
+        finally:
+            os.umask(old)
+
+    def handle_error(self, request, client_address):
+        log(f"error={type(sys.exc_info()[1]).__name__}")
+
+
+def main() -> None:
+    try:
+        secret = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "secret").read_bytes().strip()
+    except (KeyError, OSError):
+        sys.exit("no secret: the service needs LoadCredential=secret:<file>")
+    if len(secret) < 32:
+        sys.exit("the secret is shorter than 32 characters")
+    mailer = Mailer(
+        secret,
+        Path(os.environ.get("STATE_DIRECTORY", "/var/lib/databerlin-mailer")),
+        Path(os.environ.get("MAILER_ALLOW_FILE", "/etc/databerlin-mailer/allow")),
+        int(os.environ.get("MAILER_SMTP_PORT", "25")),
+        int(os.environ.get("MAILER_DAILY_CAP", "400")),
+        Path(os.environ.get("MAILER_LOG_DIR", "/var/log/postfix")),
+    )
+    with Server(os.environ.get("MAILER_SOCKET", "/run/databerlin-mailer/http.sock"), mailer) as server:
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -200,6 +200,17 @@ variable "umami_hostname" {
   default     = ""
 }
 
+variable "mailer_hostname" {
+  description = "Public hostname where databerlin.net's Worker posts job alert mails (scripts/databerlin-mailer). Optional — nothing is installed when unset. Needs umami_hostname (same Cloudflare Tunnel) and, on the server, an allow file (see scripts/setup-mailer.sh). The zone is the last two labels."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mailer_hostname == "" || can(regex("^([a-z0-9-]+\\.)+[a-z]{2,}$", var.mailer_hostname))
+    error_message = "mailer_hostname must be a plain lower-case host name."
+  }
+}
+
 variable "umami_app_secret" {
   description = "Umami APP_SECRET. Keep the value from the previous install when migrating — it signs share links and login tokens."
   type        = string
