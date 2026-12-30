@@ -83,6 +83,7 @@ postconf -e \
 # other, which group adm would allow. setgid: files postfix creates get it too.
 getent group postfix-log >/dev/null || groupadd --system postfix-log
 install -d -m 2750 -o root -g postfix-log /var/log/postfix
+[ -e /var/log/postfix/mail.log ] || touch /var/log/postfix/mail.log  # before postfix does, with its own mode
 find /var/log/postfix -maxdepth 1 -type f -name 'mail.log*' -exec chgrp postfix-log {} + -exec chmod 640 {} +
 cat > /etc/logrotate.d/databerlin-mail <<'CONF'
 /var/log/postfix/mail.log {

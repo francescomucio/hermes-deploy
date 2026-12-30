@@ -540,6 +540,19 @@ class Bounces(Case):
         )
         self.assertEqual(self.ids(), ["m"])
 
+    def test_a_line_from_the_server_itself(self):
+        # Copied from the log on 30 December 2026; the second with a dead address.
+        real = (
+            "2026-12-30T12:25:37.834895+00:00 hermes postfix/smtp[3713834]: B53FD21188: "
+            "to=<nobody@does-not-exist-databerlin.invalid>, relay=none, delay=0.09, delays=0.05/0.04/0/0, dsn=5.4.4, "
+            "status=bounced (Host or domain name not found. Name service error for name=x.invalid type=A: Host not found)\n"
+        )
+        self.send("m", "B53FD21188")
+        self.write(real)
+        self.assertEqual(self.ids(), [])
+        self.write(real.replace("dsn=5.4.4", "dsn=5.1.1"))
+        self.assertEqual(self.ids(), ["m"])
+
     def test_a_half_written_line_waits(self):
         self.send("m", "QUEUEAAAAA")
         whole = line("QUEUEAAAAA")
