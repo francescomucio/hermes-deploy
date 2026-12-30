@@ -20,8 +20,14 @@ KEYS=/etc/opendkim/keys/$DOMAIN
 
 export DEBIAN_FRONTEND=noninteractive
 debconf-set-selections <<< "postfix postfix/main_mailer_type select No configuration"
-apt-get update -qq
-apt-get install -y -qq postfix opendkim opendkim-tools ca-certificates >/dev/null
+# On a new server other setup scripts and unattended-upgrades use apt at the same
+# time. Lock::Timeout covers installing; the package lists have a lock without one.
+for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  apt-get update -qq && break
+  [ "$try" -lt 12 ] || { echo "apt-get update keeps failing" >&2; exit 1; }
+  sleep 10
+done
+apt-get -o DPkg::Lock::Timeout=300 install -y -qq postfix opendkim opendkim-tools ca-certificates >/dev/null
 
 # --- DKIM: signs what this machine sends as @databerlin.net
 install -d -m 750 -o root -g opendkim /etc/opendkim /etc/opendkim/keys "$KEYS"
@@ -100,4 +106,5 @@ else
   echo "$SELECTOR._domainkey.$DOMAIN is this TXT record (data-berlin-jobs/infra):"
   grep -o '"[^"]*"' "$KEYS/$SELECTOR.txt" | tr -d '"\n'
   echo
+  echo "New server? Then SPF, $NAME and reverse DNS need its address too."
 fi

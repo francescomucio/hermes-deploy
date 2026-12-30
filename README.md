@@ -559,7 +559,7 @@ hermes-deploy/
     └── scripts/
         ├── setup-hermes.sh             # Core: pull image, .env/compose, start, crons
         ├── setup-home-vpn.sh           # wireproxy + gost front proxy + health check/alerts
-        ├── setup-mail.sh              # Send-only Postfix + DKIM for databerlin.net's job alerts
+        ├── setup-mail.sh               # Send-only Postfix + DKIM for databerlin.net's job alerts
         ├── setup-searxng.sh            # SearXNG settings (single source of the engine list)
         ├── setup-camofox.sh            # Camofox browser container
         ├── setup-dario.sh              # Optional dario router container
