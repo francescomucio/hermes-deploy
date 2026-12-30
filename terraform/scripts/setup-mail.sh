@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Send-only mail for databerlin.net's job alerts (jobs-alert@databerlin.net).
-# Run as root on hermes; safe to run again. Nothing is received: Postfix listens
+# Run by Terraform (null_resource.hermes_mail); safe to run again. Nothing is received: Postfix listens
 # on 127.0.0.1 only, and mail for databerlin.net keeps going to Google.
 # DNS (mail. A, SPF, DKIM) is in data-berlin-jobs/infra, reverse DNS in the
 # Hetzner console. Prints the DKIM record at the end; the private key never
 # leaves /etc/opendkim.
+# A rebuilt server makes a new key, on purpose: the old one is not in the
+# backups. The check at the end then says that DNS needs the new record, and
+# reverse DNS and SPF need the new address.
+# Delivers straight to the other side: Hetzner opened the outgoing mail ports for
+# this account on request (December 2026).
 set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
 NAME=mail.databerlin.net
 DOMAIN=databerlin.net
@@ -33,7 +39,7 @@ Domain                 $DOMAIN
 Selector               $SELECTOR
 KeyFile                $KEYS/$SELECTOR.private
 OversignHeaders        From
-SignHeaders            *,+list-unsubscribe,+list-unsubscribe-post
+SignHeaders            *,+list-unsubscribe-post
 InternalHosts          127.0.0.1
 Socket                 inet:8891@127.0.0.1
 PidFile                /run/opendkim/opendkim.pid
@@ -63,7 +69,8 @@ postconf -e \
   "milter_default_action = tempfail" \
   "maximal_queue_lifetime = 1d" \
   "bounce_queue_lifetime = 1d"
-# Cron and system mail had nowhere to go before Postfix either.
+# This script owns /etc/aliases: add names here, not on the server. Cron and
+# system mail had nowhere to go before Postfix either.
 cat > /etc/aliases <<'CONF'
 postmaster: root
 root: /dev/null
@@ -74,6 +81,23 @@ systemctl enable -q opendkim postfix
 systemctl restart opendkim postfix
 
 postfix check
-echo "listening: $(ss -tlnH | awk '$4 ~ /:(25|8891)$/ {print $4}' | tr '\n' ' ')"
-echo "DKIM record $SELECTOR._domainkey.$DOMAIN:"
-cat "$KEYS/$SELECTOR.txt"
+for port in 25 8891; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -z "$(ss -tlnH "src 127.0.0.1 and sport = :$port")" ] || continue 2
+    sleep 1
+  done
+  echo "nothing listens on 127.0.0.1:$port" >&2
+  exit 1
+done
+open=$(ss -tlnH "sport = :25 or sport = :8891" | awk '$4 !~ /^127\.0\.0\.1:/ {print $4}')
+[ -z "$open" ] || { echo "reachable from outside: $open" >&2; exit 1; }
+
+# Not an error: on a new server the record can only be published after this ran.
+if opendkim-testkey -d "$DOMAIN" -s "$SELECTOR" -k "$KEYS/$SELECTOR.private"; then
+  echo "DKIM: the record in DNS matches the key on this server"
+else
+  echo "WARNING: DKIM record in DNS missing or for another key. Send nothing until"
+  echo "$SELECTOR._domainkey.$DOMAIN is this TXT record (data-berlin-jobs/infra):"
+  grep -o '"[^"]*"' "$KEYS/$SELECTOR.txt" | tr -d '"\n'
+  echo
+fi

@@ -269,6 +269,32 @@ resource "null_resource" "hermes_home_vpn" {
   }
 }
 
+# Send-only mail for databerlin.net's job alerts. No env file: it needs no secret.
+resource "null_resource" "hermes_mail" {
+  triggers = {
+    server_id   = hcloud_server.hermes.id
+    script_hash = filesha256("${path.module}/scripts/setup-mail.sh")
+  }
+
+  depends_on = [null_resource.hermes_setup]
+
+  connection {
+    type        = "ssh"
+    host        = hcloud_server.hermes.ipv4_address
+    user        = "root"
+    private_key = var.deploy_key
+  }
+
+  provisioner "file" {
+    source      = "${path.module}/scripts/setup-mail.sh"
+    destination = "/tmp/setup-mail.sh"
+  }
+
+  provisioner "remote-exec" {
+    inline = ["chmod +x /tmp/setup-mail.sh && /tmp/setup-mail.sh"]
+  }
+}
+
 # SearXNG settings (the searxng container itself is in the Hermes compose stack).
 resource "null_resource" "hermes_searxng" {
   triggers = {
@@ -441,6 +467,7 @@ resource "null_resource" "hermes_verify" {
     null_resource.hermes_setup,
     null_resource.hermes_profiles,
     null_resource.hermes_home_vpn,
+    null_resource.hermes_mail,
     null_resource.hermes_searxng,
     null_resource.hermes_camofox,
     null_resource.hermes_dario,
